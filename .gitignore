@@ -1,0 +1,45 @@
+# 编译产物与安装包（exe 请发布到 GitHub Releases，不要提交到源码目录）
+bin/
+obj/
+out/
+publish/
+release/
+*.exe
+*.dll
+*.pdb
+*.msi
+*.zip
+*.7z
+
+# 用户数据与测试笔记（严格排除个人隐私）
+data/
+notes.json
+*.xamlpkg
+*.bak
+*backup*.json
+*test*note*
+
+# 日志、临时文件与缓存
+*.log
+*.tmp
+*.temp
+*.cache
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# 本地配置、密钥与敏感信息
+*.user
+*.suo
+*.local
+*.env
+.env.*
+*.key
+*.pem
+*.pfx
+*.p12
+secrets.*
+config.local.*
