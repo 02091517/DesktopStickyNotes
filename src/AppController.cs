@@ -67,12 +67,9 @@ namespace DesktopStickyNotes
 
             CheckNextDayTodoResets(false);
 
-            EnsureCapsuleQueue();
-            _capsuleQueue.ShowAndRefresh();
-
+            // Always show ONLY the MainBoardWindow on startup (do not auto-pop standalone notes or edge capsule)
             EnsureMainBoard();
             _mainBoard.BringToFront();
-            OpenPoppedOutNotes(false);
         }
 
         private void EnsureCapsuleQueue()
@@ -962,6 +959,10 @@ namespace DesktopStickyNotes
             NoteItem doc = FindNote(docId);
             if (doc == null || string.IsNullOrWhiteSpace(newTitle)) return;
             doc.Title = newTitle.Trim();
+            if (doc.Sections != null && doc.Sections.Count > 0)
+            {
+                doc.Sections[0].Title = doc.Title;
+            }
             doc.UpdatedAtIso = DateTime.Now.ToString("o");
             _storage.SaveStore(_store);
             NoteWindow w;

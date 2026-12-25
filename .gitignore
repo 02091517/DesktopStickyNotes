@@ -4,6 +4,7 @@ obj/
 out/
 publish/
 release/
+release_v*/
 *.exe
 *.dll
 *.pdb

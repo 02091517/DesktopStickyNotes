@@ -25,11 +25,29 @@ namespace DesktopStickyNotes
         private readonly AppController _controller;
         private readonly StorageService _storage;
 
+        private class PageSnapshot
+        {
+            public byte[] XamlBytes;
+            public string CustomTitle;
+            public List<int> TodoStates;
+        }
+
         private Border _outerBorder;
         private Border _headerBorder;
+        private ScrollViewer _sectionTabsScroll;
+        private StackPanel _sectionTabsPanel;
+        private Border _pageNavStrip;
+        private ScrollViewer _pageNavScroll;
+        private StackPanel _pageNavButtonsPanel;
+        private ScrollViewer _pagesScrollViewer;
+        private StackPanel _pagesStack;
         private Border _toolbarBorder;
+        private WrapPanel _formatToolbarPanel;
         private RichTextBox _editor;
-        private TextBlock _categoryBadge;
+        private readonly List<SafeRichTextBox> _pageEditors = new List<SafeRichTextBox>();
+        private readonly List<Border> _pageCards = new List<Border>();
+        private readonly List<Button> _pageNavPills = new List<Button>();
+        private readonly List<TextBlock> _pageHeaderTitles = new List<TextBlock>();
         private TextBlock _reminderBadge;
         private TextBlock _lockBadge;
         private Button _pinButton;
@@ -43,11 +61,26 @@ namespace DesktopStickyNotes
         private DispatcherTimer _saveTimer;
         private bool _isLoading;
         private bool _allowClose;
+        private bool _suppressScrollSpy;
+        private int _currentSectionIndex;
+        private int _currentPageIndex;
         private HwndSource _hwndSource;
+
+        private NoteSectionInfo ActiveSection
+        {
+            get
+            {
+                Note.EnsureSectionsInitialized();
+                if (_currentSectionIndex < 0) _currentSectionIndex = 0;
+                if (_currentSectionIndex >= Note.Sections.Count) _currentSectionIndex = Note.Sections.Count - 1;
+                return Note.Sections[_currentSectionIndex];
+            }
+        }
 
         private ComboBox _categoryCombo;
         private ComboBox _fontCombo;
         private TextBlock _fontSizeLabel;
+        private TextBlock _typoScopeLabel;
         private Slider _fontSizeSlider;
         private TextBlock _typoFontSizeLabel;
         private Slider _lineSpacingSlider;
@@ -179,7 +212,8 @@ namespace DesktopStickyNotes
             _outerBorder.BorderThickness = new Thickness(1);
 
             Grid mainGrid = new Grid();
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(42) });
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(44) });
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
             mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -235,38 +269,20 @@ namespace DesktopStickyNotes
             rightBtns.Children.Add(hideBtn);
             headerDock.Children.Add(rightBtns);
 
-            // Left-side: + New button & badges
-            StackPanel leftPanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            Button newBtn = CreateIconButton("＋", "新建一条便签 (Ctrl+Alt+N)", OnNewNoteClick);
-            newBtn.FontWeight = FontWeights.Bold;
-            newBtn.FontSize = 14;
-            if (Note.IsLinkedDoc) newBtn.Visibility = Visibility.Collapsed;
-            leftPanel.Children.Add(newBtn);
+            // Left-side: + New button, 1st-tier Section Tabs (horizontally scrollable), and compact badges
+            DockPanel leftDock = new DockPanel { LastChildFill = true, VerticalAlignment = VerticalAlignment.Center };
 
-            Border catPill = new Border
+            if (!Note.IsLinkedDoc)
             {
-                CornerRadius = new CornerRadius(9),
-                Background = UiStyles.Brush(22, 0, 0, 0),
-                Padding = new Thickness(8, 2, 8, 2),
-                Margin = new Thickness(4, 0, 4, 0),
-                VerticalAlignment = VerticalAlignment.Center,
-                Cursor = Cursors.Hand,
-                ToolTip = Note.IsLinkedDoc ? "点击修改关联笔记名称" : "点击修改分类"
-            };
-            _categoryBadge = new TextBlock
-            {
-                FontSize = Note.IsLinkedDoc ? 12 : 11,
-                FontWeight = Note.IsLinkedDoc ? FontWeights.Bold : FontWeights.Medium,
-                Foreground = UiStyles.Brush(215, 20, 20, 20)
-            };
-            catPill.Child = _categoryBadge;
-            catPill.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-            {
-                e.Handled = true;
-                if (Note.IsLinkedDoc) PromptRenameDocTitle();
-                else OnToggleSettings(s, null);
-            };
-            leftPanel.Children.Add(catPill);
+                Button newBtn = CreateIconButton("＋", "新建一条便签 (Ctrl+Alt+N)", OnNewNoteClick);
+                newBtn.FontWeight = FontWeights.Bold;
+                newBtn.FontSize = 14;
+                DockPanel.SetDock(newBtn, Dock.Left);
+                leftDock.Children.Add(newBtn);
+            }
+
+            StackPanel statusBadges = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            DockPanel.SetDock(statusBadges, Dock.Right);
 
             _lockBadge = new TextBlock
             {
@@ -277,7 +293,7 @@ namespace DesktopStickyNotes
                 ToolTip = "已锁定",
                 Visibility = Visibility.Collapsed
             };
-            leftPanel.Children.Add(_lockBadge);
+            statusBadges.Children.Add(_lockBadge);
 
             _reminderBadge = new TextBlock
             {
@@ -295,74 +311,129 @@ namespace DesktopStickyNotes
                 e.Handled = true;
                 OnOpenReminder(s, null);
             };
-            leftPanel.Children.Add(_reminderBadge);
+            statusBadges.Children.Add(_reminderBadge);
+            leftDock.Children.Add(statusBadges);
 
-            headerDock.Children.Add(leftPanel);
+            _sectionTabsScroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(2, 0, 4, 0)
+            };
+            _sectionTabsScroll.PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                double next = _sectionTabsScroll.HorizontalOffset - (e.Delta * 0.4);
+                if (next < 0) next = 0;
+                if (next > _sectionTabsScroll.ScrollableWidth) next = _sectionTabsScroll.ScrollableWidth;
+                _sectionTabsScroll.ScrollToHorizontalOffset(next);
+                e.Handled = true;
+            };
+            _sectionTabsPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _sectionTabsScroll.Content = _sectionTabsPanel;
+            leftDock.Children.Add(_sectionTabsScroll);
+
+            headerDock.Children.Add(leftDock);
             headerContainer.Children.Add(headerDock);
             _headerBorder.Child = headerContainer;
             Grid.SetRow(_headerBorder, 0);
             mainGrid.Children.Add(_headerBorder);
 
-            // 2. RichTextBox Editor (SafeRichTextBox prevents external UIAutomation / word-picker StackOverflow crashes)
-            _editor = new SafeRichTextBox();
-            _editor.Background = Brushes.Transparent;
-            _editor.BorderThickness = new Thickness(0);
-            _editor.Padding = new Thickness(14, 10, 12, 10);
-            _editor.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-            _editor.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
-            _editor.AcceptsReturn = true;
-            _editor.AcceptsTab = true;
-            _editor.IsDocumentEnabled = true;
-            _editor.SpellCheck.IsEnabled = false;
-            _editor.Document.PagePadding = new Thickness(0);
-            _editor.Document.LineHeight = 22;
-            _editor.Document.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
-            _editor.TextChanged += OnEditorTextChanged;
-            _editor.GotKeyboardFocus += delegate { AnimateToolbarOpacity(1.0); };
-            _editor.LostKeyboardFocus += delegate { if (!IsMouseOver) AnimateToolbarOpacity(0.18); };
-            DataObject.AddPastingHandler(_editor, OnEditorPasting);
-            DataObject.AddCopyingHandler(_editor, OnEditorCopying);
+            // 2. Quick-Jump Page Navigation Strip (auto-hidden when only 1 page)
+            _pageNavStrip = new Border
+            {
+                Background = UiStyles.Brush(10, 0, 0, 0),
+                BorderBrush = UiStyles.Brush(22, 0, 0, 0),
+                BorderThickness = new Thickness(0, 0, 0, 1),
+                Padding = new Thickness(8, 4, 8, 4),
+                Visibility = Visibility.Collapsed
+            };
+            _pageNavScroll = new ScrollViewer
+            {
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Disabled
+            };
+            _pageNavScroll.PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
+            {
+                double next = _pageNavScroll.HorizontalOffset - (e.Delta * 0.4);
+                if (next < 0) next = 0;
+                if (next > _pageNavScroll.ScrollableWidth) next = _pageNavScroll.ScrollableWidth;
+                _pageNavScroll.ScrollToHorizontalOffset(next);
+                e.Handled = true;
+            };
+            _pageNavButtonsPanel = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            _pageNavScroll.Content = _pageNavButtonsPanel;
+            _pageNavStrip.Child = _pageNavScroll;
+            Grid.SetRow(_pageNavStrip, 1);
+            mainGrid.Children.Add(_pageNavStrip);
 
-            Grid.SetRow(_editor, 1);
-            mainGrid.Children.Add(_editor);
+            // 3. Word-Style Continuous Vertical Multi-Page ScrollViewer
+            _pagesScrollViewer = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Background = Brushes.Transparent,
+                CanContentScroll = false
+            };
+            _pagesScrollViewer.PreviewMouseWheel += OnPagesPreviewMouseWheel;
+            _pagesScrollViewer.ScrollChanged += OnPagesScrollChanged;
+            _pagesScrollViewer.SizeChanged += delegate { UpdateSinglePageMinHeight(); };
 
-            // 3. Bottom Floating Pill Formatting Toolbar (fades gently when idle)
+            _pagesStack = new StackPanel
+            {
+                Orientation = Orientation.Vertical
+            };
+            _pagesScrollViewer.Content = _pagesStack;
+
+            Grid.SetRow(_pagesScrollViewer, 2);
+            mainGrid.Children.Add(_pagesScrollViewer);
+
+            // 4. Bottom Floating Pill Formatting Toolbar (pure formatting, single clean row)
             _toolbarBorder = new Border();
             _toolbarBorder.Background = UiStyles.Brush(14, 0, 0, 0);
             _toolbarBorder.CornerRadius = new CornerRadius(10);
             _toolbarBorder.Margin = new Thickness(10, 2, 10, 9);
-            _toolbarBorder.Padding = new Thickness(6, 4, 6, 4);
+            _toolbarBorder.Padding = new Thickness(5, 4, 5, 4);
             _toolbarBorder.Opacity = 0.25;
 
-            WrapPanel tbPanel = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            _formatToolbarPanel = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
 
             Button boldBtn = CreateToolbarButton("B", "加粗 (Ctrl+B)", OnToggleBold);
             boldBtn.FontWeight = FontWeights.Bold;
-            tbPanel.Children.Add(boldBtn);
+            _formatToolbarPanel.Children.Add(boldBtn);
 
             Button textColorBtn = CreateToolbarButton("A", "文字颜色", OnOpenTextColorPopup);
             textColorBtn.Foreground = UiStyles.Brush("#DC2626");
             textColorBtn.FontWeight = FontWeights.Bold;
-            tbPanel.Children.Add(textColorBtn);
+            _formatToolbarPanel.Children.Add(textColorBtn);
 
             Button highlightBtn = CreateToolbarButton("重点", "标记重点高亮", OnOpenHighlightPopup);
-            tbPanel.Children.Add(highlightBtn);
+            _formatToolbarPanel.Children.Add(highlightBtn);
 
-            Button typoBtn = CreateToolbarButton("Aa 排版", "调节字体大小、行间距、字间距", OnOpenTypographyPopup);
-            tbPanel.Children.Add(typoBtn);
+            Button typoBtn = CreateToolbarButton("Aa 排版", "调节字体大小、行间距、字间距（选中文字可局部调节）", OnOpenTypographyPopup);
+            _formatToolbarPanel.Children.Add(typoBtn);
 
             Button todoBtn = CreateToolbarButton("☑ 待办", "插入待办勾选框", OnInsertCheckbox);
-            tbPanel.Children.Add(todoBtn);
+            _formatToolbarPanel.Children.Add(todoBtn);
 
             Button imgBtn = CreateToolbarButton("🖼 贴图", "插入图片（也可直接 Ctrl+V 粘贴截图）", OnInsertImage);
-            tbPanel.Children.Add(imgBtn);
+            _formatToolbarPanel.Children.Add(imgBtn);
 
             Button delBtn = CreateToolbarButton("🗑", "删除便签（移入回收站，可撤销）", OnDeleteNote);
-            delBtn.Margin = new Thickness(4, 0, 0, 0);
-            tbPanel.Children.Add(delBtn);
+            delBtn.Margin = new Thickness(2, 0, 0, 0);
+            _formatToolbarPanel.Children.Add(delBtn);
 
-            _toolbarBorder.Child = tbPanel;
-            Grid.SetRow(_toolbarBorder, 2);
+            _toolbarBorder.Child = _formatToolbarPanel;
+            Grid.SetRow(_toolbarBorder, 3);
             mainGrid.Children.Add(_toolbarBorder);
 
             MouseEnter += delegate
@@ -371,7 +442,7 @@ namespace DesktopStickyNotes
             };
             MouseLeave += delegate
             {
-                if (!IsActive || !_editor.IsKeyboardFocusWithin)
+                if (!IsActive || !IsKeyboardFocusWithin)
                 {
                     if (!_settingsPopup.IsOpen && !_colorTextPopup.IsOpen && !_highlightPopup.IsOpen && !_typographyPopup.IsOpen)
                     {
@@ -465,8 +536,18 @@ namespace DesktopStickyNotes
                 AllowsTransparency = true
             };
             Border typoBorder = CreatePopupContainer();
-            typoBorder.Width = 235;
+            typoBorder.Width = 248;
             StackPanel typoStack = new StackPanel();
+
+            _typoScopeLabel = new TextBlock
+            {
+                Text = "📄 调整整篇（选中文字可局部调字号）",
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Foreground = UiStyles.Brush("#6B7280"),
+                Margin = new Thickness(0, 0, 0, 7)
+            };
+            typoStack.Children.Add(_typoScopeLabel);
 
             // 1. Font Size
             DockPanel fsHead = new DockPanel { Margin = new Thickness(0, 0, 0, 2) };
@@ -717,9 +798,9 @@ namespace DesktopStickyNotes
                 Content = content,
                 ToolTip = tooltip,
                 Height = 24,
-                MinWidth = 26,
-                Padding = new Thickness(7, 0, 7, 0),
-                Margin = new Thickness(0, 0, 3, 0),
+                MinWidth = 24,
+                Padding = new Thickness(6, 0, 6, 0),
+                Margin = new Thickness(0, 0, 2, 0),
                 FontSize = 11.5,
                 Style = UiStyles.CreatePillButtonStyle(
                     Brushes.Transparent,
@@ -727,6 +808,28 @@ namespace DesktopStickyNotes
                     UiStyles.Brush("#374151"),
                     null,
                     7)
+            };
+            btn.Click += handler;
+            return btn;
+        }
+
+        private Button CreateSheetHeaderBtn(string content, string tooltip, RoutedEventHandler handler)
+        {
+            Button btn = new Button
+            {
+                Content = content,
+                ToolTip = tooltip,
+                Height = 19,
+                MinWidth = 20,
+                Padding = new Thickness(4, 0, 4, 0),
+                Margin = new Thickness(2, 0, 0, 0),
+                FontSize = 10,
+                Style = UiStyles.CreatePillButtonStyle(
+                    Brushes.Transparent,
+                    UiStyles.Brush(28, 0, 0, 0),
+                    UiStyles.Brush(185, 30, 30, 30),
+                    null,
+                    5)
             };
             btn.Click += handler;
             return btn;
@@ -756,27 +859,1174 @@ namespace DesktopStickyNotes
             _isLoading = true;
             try
             {
+                Note.EnsureSectionsInitialized();
+                _currentSectionIndex = Note.CurrentSectionIndex;
+                if (_currentSectionIndex < 0) _currentSectionIndex = 0;
+                if (_currentSectionIndex >= Note.Sections.Count) _currentSectionIndex = Note.Sections.Count - 1;
+                Note.CurrentSectionIndex = _currentSectionIndex;
+
+                NoteSectionInfo sec = ActiveSection;
+                _currentPageIndex = sec.GetEffectivePageIndex();
+                sec.PageCount = sec.GetEffectivePageCount();
+                sec.CurrentPageIndex = _currentPageIndex;
+
+                RebuildSectionTabsUI();
+                RebuildPagesUI();
                 ApplyTheme();
                 ApplyOpacity();
                 ApplyFont();
                 ApplyLockState();
                 UpdateCategoryUI();
                 UpdateReminderBadge();
+                SyncTypographySliders();
 
-                bool loaded = _storage.LoadFlowDocument(Note.Id, _editor.Document);
-                if (!loaded && !string.IsNullOrEmpty(Note.PlainText))
+                int initialPage = _currentPageIndex;
+                if (initialPage > 0)
                 {
-                    _editor.Document.Blocks.Clear();
-                    _editor.Document.Blocks.Add(new Paragraph(new Run(Note.PlainText)));
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+                    {
+                        ScrollToPage(initialPage, false);
+                    }));
                 }
-                RestoreSavedCheckBoxesIfMissing();
-                RewireCheckBoxesAndImages();
-                ApplyLineSpacing();
+            }
+            finally
+            {
+                _isLoading = false;
+            }
+        }
+
+        private void RebuildSectionTabsUI()
+        {
+            if (_sectionTabsPanel == null) return;
+            Note.EnsureSectionsInitialized();
+            _sectionTabsPanel.Children.Clear();
+
+            int secCount = Note.Sections.Count;
+            if (_currentSectionIndex < 0) _currentSectionIndex = 0;
+            if (_currentSectionIndex >= secCount) _currentSectionIndex = secCount - 1;
+
+            string accentHex = string.Equals(Note.ColorId, "gray", StringComparison.OrdinalIgnoreCase) ? "#2563EB" : "#D97706";
+            Brush activeBorder = BrushFromHex(accentHex);
+
+            for (int s = 0; s < secCount; s++)
+            {
+                int capturedSec = s;
+                NoteSectionInfo sec = Note.Sections[s];
+                bool isActive = (s == _currentSectionIndex);
+                string rawTitle = string.IsNullOrWhiteSpace(sec.Title) ? ("笔记 " + (s + 1)) : sec.Title;
+                string shortName = rawTitle.Length > 10 ? rawTitle.Substring(0, 10) + "…" : rawTitle;
+                string display;
+                if (secCount == 1 && Note.IsLinkedDoc)
+                    display = "📒 " + shortName;
+                else
+                    display = isActive ? ("● " + shortName) : shortName;
+
+                Button tabBtn = new Button
+                {
+                    Content = display,
+                    Height = isActive ? 24 : 22,
+                    Padding = isActive ? new Thickness(9, 0, 9, 0) : new Thickness(8, 0, 8, 0),
+                    Margin = new Thickness(0, 0, 4, 0),
+                    FontSize = isActive ? 11.5 : 11,
+                    FontWeight = isActive ? FontWeights.Bold : FontWeights.Normal,
+                    Opacity = isActive ? 1.0 : 0.72,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = string.Format("{0}（共 {1} 页 · 点击切换，双击或右键重命名/移动/删除）", rawTitle, sec.GetEffectivePageCount()),
+                    Style = isActive
+                        ? UiStyles.CreatePillButtonStyle(
+                            UiStyles.Brush(248, 255, 255, 255),
+                            Brushes.White,
+                            UiStyles.Brush("#0F172A"),
+                            activeBorder,
+                            9)
+                        : UiStyles.CreatePillButtonStyle(
+                            UiStyles.Brush(16, 0, 0, 0),
+                            UiStyles.Brush(34, 0, 0, 0),
+                            UiStyles.Brush(165, 35, 35, 35),
+                            null,
+                            9)
+                };
+
+                tabBtn.PreviewMouseLeftButtonDown += delegate(object sender, MouseButtonEventArgs e)
+                {
+                    if (e.ClickCount == 2 && !Note.IsLocked)
+                    {
+                        e.Handled = true;
+                        PromptRenameSection(capturedSec);
+                    }
+                };
+                tabBtn.Click += delegate
+                {
+                    if (capturedSec != _currentSectionIndex)
+                    {
+                        SwitchToSection(capturedSec);
+                    }
+                    else if (secCount == 1 && !Note.IsLocked)
+                    {
+                        if (Note.IsLinkedDoc) PromptRenameSection(0);
+                        else OnToggleSettings(tabBtn, null);
+                    }
+                };
+                tabBtn.ContextMenu = BuildSectionTabContextMenu(capturedSec, secCount);
+                _sectionTabsPanel.Children.Add(tabBtn);
+
+                if (isActive)
+                {
+                    Button activeBtnRef = tabBtn;
+                    Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+                    {
+                        try { activeBtnRef.BringIntoView(); } catch { }
+                    }));
+                }
+            }
+
+            if (!Note.IsLocked)
+            {
+                Button addSecBtn = new Button
+                {
+                    Content = "＋分类",
+                    Height = 21,
+                    Padding = new Thickness(7, 0, 7, 0),
+                    Margin = new Thickness(1, 0, 2, 0),
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    ToolTip = "新增一个一级分类（拥有独立的 1、2、3… 子页面）",
+                    Style = UiStyles.CreatePillButtonStyle(
+                        UiStyles.Brush(18, 0, 0, 0),
+                        UiStyles.Brush(36, 0, 0, 0),
+                        UiStyles.Brush(200, 25, 25, 25),
+                        null,
+                        9)
+                };
+                addSecBtn.Click += delegate { PromptAddNewSection(); };
+                _sectionTabsPanel.Children.Add(addSecBtn);
+
+                // Only show quick "＋新页" on Row 0 when 1 section & 1 page (Row 1 is auto-hidden)
+                if (secCount == 1 && ActiveSection.GetEffectivePageCount() <= 1)
+                {
+                    Button addPageBtn = new Button
+                    {
+                        Content = "＋新页",
+                        Height = 21,
+                        Padding = new Thickness(7, 0, 7, 0),
+                        Margin = new Thickness(1, 0, 2, 0),
+                        FontSize = 10.5,
+                        FontWeight = FontWeights.SemiBold,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        ToolTip = "在当前分类下新增第 2 页（开启 Word 式连续分页）",
+                        Style = UiStyles.CreatePillButtonStyle(
+                            UiStyles.Brush(18, 0, 0, 0),
+                            UiStyles.Brush(36, 0, 0, 0),
+                            UiStyles.Brush(200, 25, 25, 25),
+                            null,
+                            9)
+                    };
+                    addPageBtn.Click += delegate { AddNewPageAtEnd(); };
+                    _sectionTabsPanel.Children.Add(addPageBtn);
+                }
+            }
+        }
+
+        private ContextMenu BuildSectionTabContextMenu(int secIdx, int totalSec)
+        {
+            ContextMenu cm = new ContextMenu();
+            if (secIdx != _currentSectionIndex)
+            {
+                MenuItem openMi = new MenuItem { Header = "📂 切换到此分类" };
+                openMi.Click += delegate { SwitchToSection(secIdx); };
+                cm.Items.Add(openMi);
+            }
+            if (!Note.IsLocked)
+            {
+                if (cm.Items.Count > 0) cm.Items.Add(new Separator());
+                MenuItem renameMi = new MenuItem { Header = "✏ 重命名此分类..." };
+                renameMi.Click += delegate { PromptRenameSection(secIdx); };
+                cm.Items.Add(renameMi);
+
+                MenuItem addMi = new MenuItem { Header = "＋ 新建分类..." };
+                addMi.Click += delegate { PromptAddNewSection(); };
+                cm.Items.Add(addMi);
+
+                if (secIdx > 0)
+                {
+                    MenuItem leftMi = new MenuItem { Header = "← 左移此分类" };
+                    leftMi.Click += delegate { MoveSection(secIdx, secIdx - 1); };
+                    cm.Items.Add(leftMi);
+                }
+                if (secIdx < totalSec - 1)
+                {
+                    MenuItem rightMi = new MenuItem { Header = "→ 右移此分类" };
+                    rightMi.Click += delegate { MoveSection(secIdx, secIdx + 1); };
+                    cm.Items.Add(rightMi);
+                }
+                if (totalSec > 1)
+                {
+                    cm.Items.Add(new Separator());
+                    MenuItem delMi = new MenuItem { Header = "🗑 删除此分类及其全部页面" };
+                    delMi.Click += delegate { DeleteSectionAt(secIdx); };
+                    cm.Items.Add(delMi);
+                }
+            }
+            return cm;
+        }
+
+        private void SwitchToSection(int targetSecIdx)
+        {
+            Note.EnsureSectionsInitialized();
+            if (targetSecIdx < 0) targetSecIdx = 0;
+            if (targetSecIdx >= Note.Sections.Count) targetSecIdx = Note.Sections.Count - 1;
+            if (targetSecIdx == _currentSectionIndex) return;
+
+            _saveTimer.Stop();
+            SaveNow();
+
+            _currentSectionIndex = targetSecIdx;
+            Note.CurrentSectionIndex = _currentSectionIndex;
+            _currentPageIndex = ActiveSection.GetEffectivePageIndex();
+
+            _isLoading = true;
+            try
+            {
+                RebuildSectionTabsUI();
+                RebuildPagesUI();
                 SyncTypographySliders();
             }
             finally
             {
                 _isLoading = false;
+            }
+
+            SaveMetadataImmediate();
+            int targetPage = _currentPageIndex;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                ScrollToPage(targetPage, true);
+            }));
+        }
+
+        private void PromptAddNewSection()
+        {
+            if (Note.IsLocked) return;
+            Note.EnsureSectionsInitialized();
+            string defaultName = "笔记 " + (Note.Sections.Count + 1);
+
+            Window dlg = new SafeDialogWindow
+            {
+                Title = "新建一级分类",
+                Width = 290,
+                Height = 148,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                ResizeMode = ResizeMode.NoResize,
+                Background = UiStyles.Brush("#F9FAFB")
+            };
+            StackPanel sp = new StackPanel { Margin = new Thickness(16) };
+            sp.Children.Add(new TextBlock
+            {
+                Text = "分类名称（每个分类拥有独立的 1、2、3… 子页面）：",
+                FontSize = 11.5,
+                Foreground = UiStyles.Brush("#4B5563"),
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+            TextBox tb = new TextBox
+            {
+                Text = defaultName,
+                Height = 28,
+                FontSize = 13,
+                Margin = new Thickness(0, 0, 0, 10),
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            Button ok = new Button
+            {
+                Content = "创建分类",
+                Padding = new Thickness(14, 4, 14, 4),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Style = UiStyles.CreatePillButtonStyle(UiStyles.Brush("#2563EB"), UiStyles.Brush("#1D4ED8"), Brushes.White, null, 7)
+            };
+            ok.Click += delegate { dlg.DialogResult = true; dlg.Close(); };
+            tb.KeyDown += delegate(object s, KeyEventArgs ke) { if (ke.Key == Key.Enter) { dlg.DialogResult = true; dlg.Close(); } };
+            sp.Children.Add(tb);
+            sp.Children.Add(ok);
+            dlg.Content = sp;
+            dlg.Loaded += delegate { tb.Focus(); tb.SelectAll(); };
+
+            if (dlg.ShowDialog() == true)
+            {
+                string name = (tb.Text ?? "").Trim();
+                if (string.IsNullOrEmpty(name)) name = defaultName;
+
+                _saveTimer.Stop();
+                SaveNow();
+
+                NoteSectionInfo newSec = new NoteSectionInfo
+                {
+                    Id = "s_" + Guid.NewGuid().ToString("N").Substring(0, 8),
+                    Title = name,
+                    PageCount = 1,
+                    CurrentPageIndex = 0
+                };
+                Note.Sections.Add(newSec);
+                _currentSectionIndex = Note.Sections.Count - 1;
+                Note.CurrentSectionIndex = _currentSectionIndex;
+                _currentPageIndex = 0;
+
+                _isLoading = true;
+                try
+                {
+                    RebuildSectionTabsUI();
+                    RebuildPagesUI();
+                    SyncTypographySliders();
+                }
+                finally
+                {
+                    _isLoading = false;
+                }
+
+                SaveNow();
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+                {
+                    ScrollToPage(0, true);
+                }));
+            }
+        }
+
+        private void PromptRenameSection(int secIdx)
+        {
+            if (Note.IsLocked) return;
+            Note.EnsureSectionsInitialized();
+            if (secIdx < 0 || secIdx >= Note.Sections.Count) return;
+
+            Window dlg = new SafeDialogWindow
+            {
+                Title = "修改分类名称",
+                Width = 280,
+                Height = 140,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                ResizeMode = ResizeMode.NoResize,
+                Background = UiStyles.Brush("#F9FAFB")
+            };
+            StackPanel sp = new StackPanel { Margin = new Thickness(16) };
+            TextBox tb = new TextBox
+            {
+                Text = Note.Sections[secIdx].Title ?? "",
+                Height = 28,
+                FontSize = 13,
+                Margin = new Thickness(0, 0, 0, 12),
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            Button ok = new Button
+            {
+                Content = "保存名称",
+                Padding = new Thickness(12, 5, 12, 5),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Style = UiStyles.CreatePillButtonStyle(UiStyles.Brush("#2563EB"), UiStyles.Brush("#1D4ED8"), Brushes.White, null, 7)
+            };
+            ok.Click += delegate { dlg.DialogResult = true; dlg.Close(); };
+            tb.KeyDown += delegate(object s, KeyEventArgs ke) { if (ke.Key == Key.Enter) { dlg.DialogResult = true; dlg.Close(); } };
+            sp.Children.Add(tb);
+            sp.Children.Add(ok);
+            dlg.Content = sp;
+            dlg.Loaded += delegate { tb.Focus(); tb.SelectAll(); };
+
+            if (dlg.ShowDialog() == true)
+            {
+                string name = (tb.Text ?? "").Trim();
+                if (!string.IsNullOrEmpty(name))
+                {
+                    Note.Sections[secIdx].Title = name;
+                    if (Note.IsLinkedDoc && secIdx == 0)
+                    {
+                        _controller.RenameLinkedDoc(Note.Id, name);
+                    }
+                    RebuildSectionTabsUI();
+                    SaveMetadataImmediate();
+                }
+            }
+        }
+
+        private void MoveSection(int fromIdx, int toIdx)
+        {
+            if (Note.IsLocked) return;
+            Note.EnsureSectionsInitialized();
+            if (fromIdx < 0 || fromIdx >= Note.Sections.Count || toIdx < 0 || toIdx >= Note.Sections.Count || fromIdx == toIdx) return;
+
+            _saveTimer.Stop();
+            SaveNow();
+
+            NoteSectionInfo tmp = Note.Sections[fromIdx];
+            Note.Sections[fromIdx] = Note.Sections[toIdx];
+            Note.Sections[toIdx] = tmp;
+
+            if (_currentSectionIndex == fromIdx) _currentSectionIndex = toIdx;
+            else if (_currentSectionIndex == toIdx) _currentSectionIndex = fromIdx;
+            Note.CurrentSectionIndex = _currentSectionIndex;
+
+            RebuildSectionTabsUI();
+            SaveMetadataImmediate();
+        }
+
+        private void DeleteSectionAt(int delIdx)
+        {
+            if (Note.IsLocked) return;
+            Note.EnsureSectionsInitialized();
+            if (Note.Sections.Count <= 1 || delIdx < 0 || delIdx >= Note.Sections.Count) return;
+
+            NoteSectionInfo target = Note.Sections[delIdx];
+            string secTitle = string.IsNullOrWhiteSpace(target.Title) ? ("笔记 " + (delIdx + 1)) : target.Title;
+            if (MessageBox.Show(
+                string.Format("确定删除分类「{0}」及其包含的全部 {1} 个页面吗？删除后无法恢复。", secTitle, target.GetEffectivePageCount()),
+                "删除分类确认",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            _saveTimer.Stop();
+            SaveNow();
+
+            _storage.DeleteSectionContent(Note.Id, target.Id);
+            Note.Sections.RemoveAt(delIdx);
+
+            if (delIdx < _currentSectionIndex) _currentSectionIndex--;
+            if (_currentSectionIndex >= Note.Sections.Count) _currentSectionIndex = Note.Sections.Count - 1;
+            if (_currentSectionIndex < 0) _currentSectionIndex = 0;
+            Note.CurrentSectionIndex = _currentSectionIndex;
+            _currentPageIndex = ActiveSection.GetEffectivePageIndex();
+
+            _isLoading = true;
+            try
+            {
+                RebuildSectionTabsUI();
+                RebuildPagesUI();
+                UpdateNotePlainTextSummary();
+            }
+            finally
+            {
+                _isLoading = false;
+            }
+            SaveMetadataImmediate();
+        }
+
+        private SafeRichTextBox CreatePageEditor(int pageIndex)
+        {
+            NoteColorPreset preset = NoteColorPreset.GetById(Note.ColorId);
+            string ff = string.IsNullOrEmpty(Note.FontFamily) ? "Microsoft YaHei UI" : Note.FontFamily;
+            double fs = Note.FontSize < 10 ? 14 : Note.FontSize;
+
+            SafeRichTextBox ed = new SafeRichTextBox();
+            ed.Background = Brushes.Transparent;
+            ed.BorderThickness = new Thickness(0);
+            ed.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            ed.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            ed.AcceptsReturn = true;
+            ed.AcceptsTab = true;
+            ed.IsDocumentEnabled = true;
+            ed.IsInactiveSelectionHighlightEnabled = true;
+            ed.SpellCheck.IsEnabled = false;
+            ed.IsReadOnly = Note.IsLocked;
+            ed.Foreground = BrushFromHex(preset.TextHex);
+            ed.FontFamily = new FontFamily(ff);
+            ed.FontSize = fs;
+            ed.Document.FontFamily = new FontFamily(ff);
+            ed.Document.FontSize = fs;
+            ed.Document.PagePadding = new Thickness(0);
+            ed.Document.LineStackingStrategy = LineStackingStrategy.MaxHeight;
+
+            int capturedIdx = pageIndex;
+            ed.GotKeyboardFocus += delegate
+            {
+                SetActivePage(capturedIdx);
+                AnimateToolbarOpacity(1.0);
+            };
+            ed.PreviewMouseDown += delegate
+            {
+                SetActivePage(capturedIdx);
+            };
+            ed.LostKeyboardFocus += delegate
+            {
+                if (!IsMouseOver) AnimateToolbarOpacity(0.18);
+            };
+            ed.TextChanged += delegate
+            {
+                if (_isLoading) return;
+                ScheduleSave();
+                UpdateNavPillLabel(capturedIdx);
+            };
+            ed.SelectionChanged += delegate
+            {
+                if (_isLoading) return;
+                if (ed.IsKeyboardFocusWithin)
+                {
+                    EnsureCaretVisibleInScrollViewer(ed);
+                }
+            };
+            DataObject.AddPastingHandler(ed, OnEditorPasting);
+            DataObject.AddCopyingHandler(ed, OnEditorCopying);
+            return ed;
+        }
+
+        private void RebuildPagesUI()
+        {
+            NoteSectionInfo sec = ActiveSection;
+            int total = sec.GetEffectivePageCount();
+            if (_currentPageIndex < 0) _currentPageIndex = 0;
+            if (_currentPageIndex >= total) _currentPageIndex = total - 1;
+            sec.CurrentPageIndex = _currentPageIndex;
+
+            _pagesStack.Children.Clear();
+            _pageEditors.Clear();
+            _pageCards.Clear();
+            _pageHeaderTitles.Clear();
+
+            for (int pIdx = 0; pIdx < total; pIdx++)
+            {
+                int capturedIdx = pIdx;
+                SafeRichTextBox ed = CreatePageEditor(pIdx);
+                ed.Document.Blocks.Clear();
+                bool loaded = _storage.LoadFlowDocument(Note.Id, sec.Id, pIdx, ed.Document);
+                if (!loaded)
+                {
+                    if (string.IsNullOrEmpty(sec.Id) && pIdx == 0 && !string.IsNullOrEmpty(Note.PlainText))
+                    {
+                        ed.Document.Blocks.Add(new Paragraph(new Run(Note.PlainText)));
+                    }
+                    else
+                    {
+                        ed.Document.Blocks.Add(new Paragraph());
+                    }
+                }
+                RestoreSavedCheckBoxesForEditor(ed, pIdx);
+                RewireCheckBoxesAndImagesForEditor(ed);
+                ApplyLineSpacingToEditor(ed);
+
+                _pageEditors.Add(ed);
+
+                if (total == 1)
+                {
+                    ed.Padding = new Thickness(14, 10, 12, 10);
+                    Border card = new Border
+                    {
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        Margin = new Thickness(0),
+                        Child = ed
+                    };
+                    _pageCards.Add(card);
+                    _pagesStack.Children.Add(card);
+                }
+                else
+                {
+                    ed.Padding = new Thickness(12, 8, 12, 12);
+                    ed.MinHeight = 165;
+
+                    Border card = new Border
+                    {
+                        CornerRadius = new CornerRadius(10),
+                        BorderThickness = new Thickness(1),
+                        Margin = new Thickness(10, pIdx == 0 ? 8 : 4, 10, 8)
+                    };
+
+                    StackPanel cardStack = new StackPanel { Orientation = Orientation.Vertical };
+
+                    // Word-style Sheet Header Divider Bar
+                    Border sheetHeader = new Border
+                    {
+                        Height = 25,
+                        CornerRadius = new CornerRadius(9, 9, 0, 0),
+                        Background = UiStyles.Brush(15, 0, 0, 0),
+                        BorderBrush = UiStyles.Brush(18, 0, 0, 0),
+                        BorderThickness = new Thickness(0, 0, 0, 1),
+                        Padding = new Thickness(9, 0, 5, 0)
+                    };
+
+                    DockPanel hdrDock = new DockPanel { LastChildFill = true };
+
+                    if (!Note.IsLocked)
+                    {
+                        StackPanel hdrBtns = new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        DockPanel.SetDock(hdrBtns, Dock.Right);
+
+                        hdrBtns.Children.Add(CreateSheetHeaderBtn("✎", "修改本页标题", delegate { PromptRenamePageTitle(capturedIdx); }));
+                        if (pIdx > 0)
+                            hdrBtns.Children.Add(CreateSheetHeaderBtn("↑", "与上一页交换位置", delegate { MovePage(capturedIdx, capturedIdx - 1); }));
+                        if (pIdx < total - 1)
+                            hdrBtns.Children.Add(CreateSheetHeaderBtn("↓", "与下一页交换位置", delegate { MovePage(capturedIdx, capturedIdx + 1); }));
+                        hdrBtns.Children.Add(CreateSheetHeaderBtn("＋", "在此页下方插入新页", delegate { InsertPageAfter(capturedIdx); }));
+                        hdrBtns.Children.Add(CreateSheetHeaderBtn("🗑", "删除本页", delegate { DeletePageAt(capturedIdx); }));
+
+                        hdrDock.Children.Add(hdrBtns);
+                    }
+
+                    TextBlock titleTb = new TextBlock
+                    {
+                        Text = GetSheetHeaderText(pIdx),
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = UiStyles.Brush(180, 25, 25, 25),
+                        VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Cursor = Note.IsLocked ? Cursors.Arrow : Cursors.Hand,
+                        ToolTip = Note.IsLocked ? null : "点击修改本页标题"
+                    };
+                    if (!Note.IsLocked)
+                    {
+                        titleTb.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                        {
+                            e.Handled = true;
+                            PromptRenamePageTitle(capturedIdx);
+                        };
+                    }
+                    _pageHeaderTitles.Add(titleTb);
+                    hdrDock.Children.Add(titleTb);
+                    sheetHeader.Child = hdrDock;
+
+                    cardStack.Children.Add(sheetHeader);
+                    cardStack.Children.Add(ed);
+                    card.Child = cardStack;
+
+                    _pageCards.Add(card);
+                    _pagesStack.Children.Add(card);
+                }
+            }
+
+            if (total >= 2 && !Note.IsLocked)
+            {
+                Button footerAddBtn = new Button
+                {
+                    Content = "＋ 点击新增下一页",
+                    Height = 28,
+                    Margin = new Thickness(10, 0, 10, 10),
+                    FontSize = 11.5,
+                    FontWeight = FontWeights.SemiBold,
+                    Style = UiStyles.CreatePillButtonStyle(
+                        UiStyles.Brush(14, 0, 0, 0),
+                        UiStyles.Brush(28, 0, 0, 0),
+                        UiStyles.Brush(185, 30, 30, 30),
+                        UiStyles.Brush(28, 0, 0, 0),
+                        8)
+                };
+                footerAddBtn.Click += delegate { AddNewPageAtEnd(); };
+                _pagesStack.Children.Add(footerAddBtn);
+            }
+
+            _editor = _pageEditors[_currentPageIndex];
+            RebuildPageNavStrip();
+            ApplyPageCardsTheme();
+            UpdateSinglePageMinHeight();
+        }
+
+        private void UpdateSinglePageMinHeight()
+        {
+            if (_pagesScrollViewer == null || _pageEditors.Count != 1) return;
+            double vh = _pagesScrollViewer.ViewportHeight;
+            _pageEditors[0].MinHeight = Math.Max(140, vh > 20 ? vh - 8 : 160);
+        }
+
+        private string GetSheetHeaderText(int pageIndex)
+        {
+            string custom = ActiveSection.GetPageCustomTitle(pageIndex);
+            if (!string.IsNullOrEmpty(custom))
+                return string.Format("📄 第 {0} 页 · {1}", pageIndex + 1, custom);
+            return string.Format("📄 第 {0} 页", pageIndex + 1);
+        }
+
+        private string GetNavPillText(int pageIndex)
+        {
+            string custom = ActiveSection.GetPageCustomTitle(pageIndex);
+            if (!string.IsNullOrEmpty(custom))
+            {
+                string shortTitle = custom.Length > 7 ? custom.Substring(0, 7) + "…" : custom;
+                return string.Format("{0} · {1}", pageIndex + 1, shortTitle);
+            }
+            if (pageIndex >= 0 && pageIndex < _pageEditors.Count)
+            {
+                string plain = ExtractPlainText(_pageEditors[pageIndex].Document);
+                if (!string.IsNullOrWhiteSpace(plain))
+                {
+                    string firstLine = plain.Replace("\r", "\n").Split('\n')[0].Trim();
+                    if (firstLine.StartsWith("[ ] ") || firstLine.StartsWith("[x] "))
+                        firstLine = firstLine.Substring(4).Trim();
+                    if (!string.IsNullOrEmpty(firstLine))
+                    {
+                        string shortLine = firstLine.Length > 5 ? firstLine.Substring(0, 5) + "…" : firstLine;
+                        return string.Format("{0} · {1}", pageIndex + 1, shortLine);
+                    }
+                }
+            }
+            return string.Format("第 {0} 页", pageIndex + 1);
+        }
+
+        private void UpdateNavPillLabel(int pageIndex)
+        {
+            if (pageIndex >= 0 && pageIndex < _pageNavPills.Count)
+            {
+                _pageNavPills[pageIndex].Content = GetNavPillText(pageIndex);
+            }
+        }
+
+        private void RebuildPageNavStrip()
+        {
+            if (_pageNavStrip == null || _pageNavButtonsPanel == null) return;
+            _pageNavButtonsPanel.Children.Clear();
+            _pageNavPills.Clear();
+
+            NoteSectionInfo sec = ActiveSection;
+            int total = sec.GetEffectivePageCount();
+            int secCount = Note.GetEffectiveSectionCount();
+            if (secCount <= 1 && total <= 1)
+            {
+                _pageNavStrip.Visibility = Visibility.Collapsed;
+                return;
+            }
+
+            _pageNavStrip.Visibility = Visibility.Visible;
+            for (int i = 0; i < total; i++)
+            {
+                int capturedIdx = i;
+                Button pill = new Button
+                {
+                    Content = GetNavPillText(i),
+                    Height = 22,
+                    Padding = new Thickness(8, 0, 8, 0),
+                    Margin = new Thickness(0, 0, 4, 0),
+                    FontSize = 11,
+                    ToolTip = string.Format("点击跳转到第 {0} 页（右键可改名/插入/调序/删除）", i + 1)
+                };
+                pill.Click += delegate { ScrollToPage(capturedIdx, true); };
+                pill.ContextMenu = BuildPagePillContextMenu(capturedIdx, total);
+                _pageNavPills.Add(pill);
+                _pageNavButtonsPanel.Children.Add(pill);
+            }
+
+            if (!Note.IsLocked)
+            {
+                Button addPill = new Button
+                {
+                    Content = "＋新页",
+                    Height = 22,
+                    Padding = new Thickness(7, 0, 7, 0),
+                    Margin = new Thickness(0, 0, 2, 0),
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.SemiBold,
+                    ToolTip = "在当前分类末尾新增一页",
+                    Style = UiStyles.CreatePillButtonStyle(
+                        UiStyles.Brush(18, 0, 0, 0),
+                        UiStyles.Brush(36, 0, 0, 0),
+                        UiStyles.Brush(190, 30, 30, 30),
+                        null,
+                        7)
+                };
+                addPill.Click += delegate { AddNewPageAtEnd(); };
+                _pageNavButtonsPanel.Children.Add(addPill);
+            }
+
+            RefreshActivePageVisuals();
+        }
+
+        private ContextMenu BuildPagePillContextMenu(int pageIndex, int total)
+        {
+            ContextMenu cm = new ContextMenu();
+            MenuItem jumpMi = new MenuItem { Header = "📄 跳转到第 " + (pageIndex + 1) + " 页" };
+            jumpMi.Click += delegate { ScrollToPage(pageIndex, true); };
+            cm.Items.Add(jumpMi);
+
+            if (!Note.IsLocked)
+            {
+                cm.Items.Add(new Separator());
+                MenuItem renameMi = new MenuItem { Header = "✏ 修改本页标题..." };
+                renameMi.Click += delegate { PromptRenamePageTitle(pageIndex); };
+                cm.Items.Add(renameMi);
+
+                MenuItem insMi = new MenuItem { Header = "＋ 在此页下方插入新页" };
+                insMi.Click += delegate { InsertPageAfter(pageIndex); };
+                cm.Items.Add(insMi);
+
+                if (pageIndex > 0)
+                {
+                    MenuItem upMi = new MenuItem { Header = "↑ 上移本页" };
+                    upMi.Click += delegate { MovePage(pageIndex, pageIndex - 1); };
+                    cm.Items.Add(upMi);
+                }
+                if (pageIndex < total - 1)
+                {
+                    MenuItem downMi = new MenuItem { Header = "↓ 下移本页" };
+                    downMi.Click += delegate { MovePage(pageIndex, pageIndex + 1); };
+                    cm.Items.Add(downMi);
+                }
+                if (total > 1)
+                {
+                    cm.Items.Add(new Separator());
+                    MenuItem delMi = new MenuItem { Header = "🗑 删除本页" };
+                    delMi.Click += delegate { DeletePageAt(pageIndex); };
+                    cm.Items.Add(delMi);
+                }
+            }
+            return cm;
+        }
+
+        private void SetActivePage(int pageIndex)
+        {
+            if (pageIndex < 0 || pageIndex >= _pageEditors.Count) return;
+            bool changed = (_currentPageIndex != pageIndex || _editor != _pageEditors[pageIndex]);
+            _currentPageIndex = pageIndex;
+            ActiveSection.CurrentPageIndex = _currentPageIndex;
+            if (string.IsNullOrEmpty(ActiveSection.Id)) Note.CurrentPageIndex = _currentPageIndex;
+            _editor = _pageEditors[pageIndex];
+            if (changed) RefreshActivePageVisuals();
+        }
+
+        private void RefreshActivePageVisuals()
+        {
+            NoteColorPreset preset = NoteColorPreset.GetById(Note.ColorId);
+            for (int i = 0; i < _pageNavPills.Count; i++)
+            {
+                bool active = (i == _currentPageIndex);
+                Button pill = _pageNavPills[i];
+                pill.FontWeight = active ? FontWeights.Bold : FontWeights.Normal;
+                pill.Style = UiStyles.CreatePillButtonStyle(
+                    active ? UiStyles.Brush(225, 255, 255, 255) : UiStyles.Brush(16, 0, 0, 0),
+                    active ? UiStyles.Brush(240, 255, 255, 255) : UiStyles.Brush(32, 0, 0, 0),
+                    active ? UiStyles.Brush("#111827") : UiStyles.Brush(175, 30, 30, 30),
+                    active ? BrushFromHex(preset.BorderHex) : null,
+                    7);
+                if (active)
+                {
+                    try { pill.BringIntoView(); } catch { }
+                }
+            }
+
+            ApplyPageCardsTheme();
+        }
+
+        private void ApplyPageCardsTheme()
+        {
+            if (_pageCards.Count <= 1) return;
+            NoteColorPreset preset = NoteColorPreset.GetById(Note.ColorId);
+            for (int i = 0; i < _pageCards.Count; i++)
+            {
+                bool active = (i == _currentPageIndex);
+                _pageCards[i].Background = UiStyles.Brush(135, 255, 255, 255);
+                _pageCards[i].BorderBrush = active
+                    ? UiStyles.BrushWithAlpha(preset.BorderHex, 1.0)
+                    : UiStyles.BrushWithAlpha(preset.BorderHex, 0.55);
+                _pageCards[i].BorderThickness = new Thickness(active ? 1.5 : 1.0);
+            }
+        }
+
+        private void ScrollToPage(int pageIdx, bool focusEditor)
+        {
+            if (_pageCards.Count == 0 || _pageEditors.Count == 0) return;
+            if (pageIdx < 0) pageIdx = 0;
+            if (pageIdx >= _pageCards.Count) pageIdx = _pageCards.Count - 1;
+
+            SetActivePage(pageIdx);
+            _suppressScrollSpy = true;
+            try
+            {
+                _pagesStack.UpdateLayout();
+                double targetY = 0;
+                if (pageIdx > 0)
+                {
+                    Point pt = _pageCards[pageIdx].TranslatePoint(new Point(0, 0), _pagesStack);
+                    targetY = Math.Max(0, pt.Y - 6);
+                }
+                _pagesScrollViewer.ScrollToVerticalOffset(targetY);
+            }
+            catch { }
+
+            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(delegate
+            {
+                _suppressScrollSpy = false;
+            }));
+
+            if (focusEditor && pageIdx >= 0 && pageIdx < _pageEditors.Count)
+            {
+                _pageEditors[pageIdx].Focus();
+            }
+        }
+
+        private void OnPagesPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        {
+            if (_pagesScrollViewer == null) return;
+            if (Keyboard.Modifiers == ModifierKeys.Control) return;
+            double nextOffset = _pagesScrollViewer.VerticalOffset - (e.Delta * 0.45);
+            if (nextOffset < 0) nextOffset = 0;
+            if (nextOffset > _pagesScrollViewer.ScrollableHeight) nextOffset = _pagesScrollViewer.ScrollableHeight;
+            _pagesScrollViewer.ScrollToVerticalOffset(nextOffset);
+            e.Handled = true;
+        }
+
+        private void OnPagesScrollChanged(object sender, ScrollChangedEventArgs e)
+        {
+            if (_isLoading || _suppressScrollSpy || _pageCards.Count <= 1) return;
+            double probeY = _pagesScrollViewer.ViewportHeight * 0.35;
+            int bestIdx = _currentPageIndex;
+            for (int i = 0; i < _pageCards.Count; i++)
+            {
+                try
+                {
+                    Point topPt = _pageCards[i].TranslatePoint(new Point(0, 0), _pagesScrollViewer);
+                    double botY = topPt.Y + _pageCards[i].ActualHeight;
+                    if (topPt.Y <= probeY && botY >= probeY)
+                    {
+                        bestIdx = i;
+                        break;
+                    }
+                    if (topPt.Y <= probeY) bestIdx = i;
+                }
+                catch { }
+            }
+            if (bestIdx != _currentPageIndex && bestIdx >= 0 && bestIdx < _pageEditors.Count)
+            {
+                _currentPageIndex = bestIdx;
+                ActiveSection.CurrentPageIndex = bestIdx;
+                if (string.IsNullOrEmpty(ActiveSection.Id)) Note.CurrentPageIndex = bestIdx;
+                _editor = _pageEditors[bestIdx];
+                RefreshActivePageVisuals();
+            }
+        }
+
+        private void EnsureCaretVisibleInScrollViewer(RichTextBox ed)
+        {
+            if (ed == null || _pagesScrollViewer == null || !ed.Selection.IsEmpty) return;
+            try
+            {
+                Rect r = ed.CaretPosition.GetCharacterRect(LogicalDirection.Forward);
+                if (r.IsEmpty || double.IsNaN(r.Top) || double.IsInfinity(r.Top)) return;
+                Point topPt = ed.TranslatePoint(new Point(0, r.Top), _pagesScrollViewer);
+                Point botPt = ed.TranslatePoint(new Point(0, r.Bottom), _pagesScrollViewer);
+                double vh = _pagesScrollViewer.ViewportHeight;
+                if (vh <= 40) return;
+
+                if (botPt.Y > vh - 20)
+                {
+                    _pagesScrollViewer.ScrollToVerticalOffset(_pagesScrollViewer.VerticalOffset + (botPt.Y - (vh - 24)));
+                }
+                else if (topPt.Y < 10)
+                {
+                    _pagesScrollViewer.ScrollToVerticalOffset(Math.Max(0, _pagesScrollViewer.VerticalOffset + (topPt.Y - 14)));
+                }
+            }
+            catch { }
+        }
+
+        private static byte[] SerializeDocumentToBytes(FlowDocument doc)
+        {
+            if (doc == null) return new byte[0];
+            TextRange range = new TextRange(doc.ContentStart, doc.ContentEnd);
+            using (MemoryStream ms = new MemoryStream())
+            {
+                range.Save(ms, DataFormats.XamlPackage);
+                return ms.ToArray();
+            }
+        }
+
+        private List<PageSnapshot> CaptureAllPageSnapshots()
+        {
+            NoteSectionInfo sec = ActiveSection;
+            List<PageSnapshot> list = new List<PageSnapshot>();
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                list.Add(new PageSnapshot
+                {
+                    XamlBytes = SerializeDocumentToBytes(_pageEditors[i].Document),
+                    CustomTitle = sec.GetPageCustomTitle(i),
+                    TodoStates = ExtractParagraphTodoStates(_pageEditors[i].Document)
+                });
+            }
+            return list;
+        }
+
+        private void ApplySnapshotsAndRebuild(List<PageSnapshot> snaps, int targetActiveIdx)
+        {
+            if (snaps == null || snaps.Count == 0) return;
+            _saveTimer.Stop();
+
+            NoteSectionInfo sec = ActiveSection;
+            sec.PageCount = snaps.Count;
+            sec.PageTitles = new List<string>();
+            sec.PageTodoStates = new List<List<int>>();
+
+            for (int i = 0; i < snaps.Count; i++)
+            {
+                _storage.SaveRawXamlPackage(Note.Id, sec.Id, i, snaps[i].XamlBytes);
+                sec.PageTitles.Add(snaps[i].CustomTitle ?? "");
+                sec.SetTodoStatesForPage(i, snaps[i].TodoStates ?? new List<int>());
+            }
+            _storage.TrimExtraPageFiles(Note.Id, sec.Id, snaps.Count);
+
+            if (targetActiveIdx < 0) targetActiveIdx = 0;
+            if (targetActiveIdx >= snaps.Count) targetActiveIdx = snaps.Count - 1;
+            _currentPageIndex = targetActiveIdx;
+            sec.CurrentPageIndex = targetActiveIdx;
+
+            if (string.IsNullOrEmpty(sec.Id))
+            {
+                Note.PageCount = sec.PageCount;
+                Note.CurrentPageIndex = sec.CurrentPageIndex;
+                Note.PageTitles = new List<string>(sec.PageTitles);
+                Note.ParagraphTodoStates = sec.GetTodoStatesForPage(0) ?? new List<int>();
+            }
+
+            _isLoading = true;
+            try
+            {
+                RebuildSectionTabsUI();
+                RebuildPagesUI();
+                UpdateNotePlainTextSummary();
+            }
+            finally
+            {
+                _isLoading = false;
+            }
+
+            SaveMetadataImmediate();
+            int focusIdx = targetActiveIdx;
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(delegate
+            {
+                ScrollToPage(focusIdx, true);
+            }));
+        }
+
+        private void AddNewPageAtEnd()
+        {
+            if (Note.IsLocked) return;
+            List<PageSnapshot> snaps = CaptureAllPageSnapshots();
+            snaps.Add(new PageSnapshot { XamlBytes = new byte[0], CustomTitle = "", TodoStates = new List<int>() });
+            ApplySnapshotsAndRebuild(snaps, snaps.Count - 1);
+        }
+
+        private void InsertPageAfter(int pageIndex)
+        {
+            if (Note.IsLocked) return;
+            List<PageSnapshot> snaps = CaptureAllPageSnapshots();
+            int insertAt = Math.Max(0, Math.Min(snaps.Count, pageIndex + 1));
+            snaps.Insert(insertAt, new PageSnapshot { XamlBytes = new byte[0], CustomTitle = "", TodoStates = new List<int>() });
+            ApplySnapshotsAndRebuild(snaps, insertAt);
+        }
+
+        private void MovePage(int fromIdx, int toIdx)
+        {
+            if (Note.IsLocked) return;
+            List<PageSnapshot> snaps = CaptureAllPageSnapshots();
+            if (fromIdx < 0 || fromIdx >= snaps.Count || toIdx < 0 || toIdx >= snaps.Count || fromIdx == toIdx) return;
+            PageSnapshot tmp = snaps[fromIdx];
+            snaps[fromIdx] = snaps[toIdx];
+            snaps[toIdx] = tmp;
+            ApplySnapshotsAndRebuild(snaps, toIdx);
+        }
+
+        private void DeletePageAt(int delIdx)
+        {
+            if (Note.IsLocked) return;
+            List<PageSnapshot> snaps = CaptureAllPageSnapshots();
+            if (snaps.Count <= 1 || delIdx < 0 || delIdx >= snaps.Count) return;
+
+            if (MessageBox.Show(
+                string.Format("确定删除第 {0} 页吗？该页内容将被永久移除。", delIdx + 1),
+                "删除此页",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question) != MessageBoxResult.Yes)
+            {
+                return;
+            }
+
+            snaps.RemoveAt(delIdx);
+            int nextActive = Math.Min(delIdx, snaps.Count - 1);
+            ApplySnapshotsAndRebuild(snaps, nextActive);
+        }
+
+        private void PromptRenamePageTitle(int pageIndex)
+        {
+            if (Note.IsLocked) return;
+            Window dlg = new SafeDialogWindow
+            {
+                Title = string.Format("设置第 {0} 页标题", pageIndex + 1),
+                Width = 280,
+                Height = 148,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                ResizeMode = ResizeMode.NoResize,
+                Background = UiStyles.Brush("#F9FAFB")
+            };
+            StackPanel sp = new StackPanel { Margin = new Thickness(16) };
+            sp.Children.Add(new TextBlock
+            {
+                Text = "页标题（留空则自动显示首行摘要）：",
+                FontSize = 11.5,
+                Foreground = UiStyles.Brush("#4B5563"),
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+            TextBox tb = new TextBox
+            {
+                Text = ActiveSection.GetPageCustomTitle(pageIndex),
+                Height = 28,
+                FontSize = 13,
+                Margin = new Thickness(0, 0, 0, 10),
+                VerticalContentAlignment = VerticalAlignment.Center
+            };
+            Button ok = new Button
+            {
+                Content = "确定",
+                Padding = new Thickness(14, 4, 14, 4),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Style = UiStyles.CreatePillButtonStyle(UiStyles.Brush("#D97706"), UiStyles.Brush("#B45309"), Brushes.White, null, 7)
+            };
+            ok.Click += delegate { dlg.DialogResult = true; dlg.Close(); };
+            tb.KeyDown += delegate(object s, KeyEventArgs ke) { if (ke.Key == Key.Enter) { dlg.DialogResult = true; dlg.Close(); } };
+            sp.Children.Add(tb);
+            sp.Children.Add(ok);
+            dlg.Content = sp;
+            dlg.Loaded += delegate { tb.Focus(); tb.SelectAll(); };
+
+            if (dlg.ShowDialog() == true)
+            {
+                ActiveSection.SetPageCustomTitle(pageIndex, tb.Text);
+                if (string.IsNullOrEmpty(ActiveSection.Id)) Note.SetPageCustomTitle(pageIndex, tb.Text);
+                if (pageIndex >= 0 && pageIndex < _pageHeaderTitles.Count)
+                    _pageHeaderTitles[pageIndex].Text = GetSheetHeaderText(pageIndex);
+                UpdateNavPillLabel(pageIndex);
+                SaveMetadataImmediate();
+            }
+        }
+
+        private List<int> GetSavedTodoStatesForPage(int pageIndex)
+        {
+            return ActiveSection.GetTodoStatesForPage(pageIndex);
+        }
+
+        private void SetSavedTodoStatesForPage(int pageIndex, List<int> states)
+        {
+            ActiveSection.SetTodoStatesForPage(pageIndex, states);
+            if (string.IsNullOrEmpty(ActiveSection.Id) && pageIndex == 0)
+            {
+                Note.ParagraphTodoStates = states;
+            }
+        }
+
+        private void UpdateNotePlainTextSummary()
+        {
+            if (_currentSectionIndex != 0 && !string.IsNullOrWhiteSpace(Note.PlainText)) return;
+            string summary = "";
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                string txt = ExtractPlainText(_pageEditors[i].Document);
+                if (!string.IsNullOrWhiteSpace(txt))
+                {
+                    summary = txt;
+                    break;
+                }
+            }
+            if (_currentSectionIndex == 0 || !string.IsNullOrWhiteSpace(summary))
+            {
+                Note.PlainText = summary;
             }
         }
 
@@ -791,22 +2041,23 @@ namespace DesktopStickyNotes
             return false;
         }
 
-        private void RestoreSavedCheckBoxesIfMissing()
+        private void RestoreSavedCheckBoxesForEditor(RichTextBox editor, int pageIndex)
         {
-            if (Note.ParagraphTodoStates == null || Note.ParagraphTodoStates.Count == 0) return;
+            List<int> states = GetSavedTodoStatesForPage(pageIndex);
+            if (states == null || states.Count == 0 || editor == null) return;
 
             // Snapshot paragraphs first because mutating p.Inlines increments FlowDocument's TextContainer generation
             List<Paragraph> paras = new List<Paragraph>();
-            foreach (Block block in _editor.Document.Blocks)
+            foreach (Block block in editor.Document.Blocks)
             {
                 Paragraph p = block as Paragraph;
                 if (p != null) paras.Add(p);
             }
 
-            for (int idx = 0; idx < paras.Count && idx < Note.ParagraphTodoStates.Count; idx++)
+            for (int idx = 0; idx < paras.Count && idx < states.Count; idx++)
             {
                 Paragraph p = paras[idx];
-                int state = Note.ParagraphTodoStates[idx];
+                int state = states[idx];
                 if ((state == 0 || state == 1) && !ParagraphHasCheckBox(p))
                 {
                     Run firstRun = p.Inlines.FirstInline as Run;
@@ -834,7 +2085,16 @@ namespace DesktopStickyNotes
 
         private void RewireCheckBoxesAndImages()
         {
-            foreach (Block block in _editor.Document.Blocks)
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                RewireCheckBoxesAndImagesForEditor(_pageEditors[i]);
+            }
+        }
+
+        private void RewireCheckBoxesAndImagesForEditor(RichTextBox editor)
+        {
+            if (editor == null) return;
+            foreach (Block block in editor.Document.Blocks)
             {
                 Paragraph p = block as Paragraph;
                 if (p == null) continue;
@@ -905,7 +2165,13 @@ namespace DesktopStickyNotes
             _outerBorder.Background = UiStyles.BrushWithAlpha(preset.BodyHex, bgAlpha);
             _outerBorder.BorderBrush = UiStyles.BrushWithAlpha(preset.BorderHex, Math.Min(1.0, bgAlpha + 0.15));
             _headerBorder.Background = UiStyles.BrushWithAlpha(preset.HeaderHex, Math.Min(1.0, bgAlpha + 0.06));
-            _editor.Foreground = BrushFromHex(preset.TextHex);
+            SolidColorBrush textBrush = BrushFromHex(preset.TextHex);
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                _pageEditors[i].Foreground = textBrush;
+            }
+            ApplyPageCardsTheme();
+            RebuildSectionTabsUI();
         }
 
         private void ApplyOpacity()
@@ -928,23 +2194,28 @@ namespace DesktopStickyNotes
         {
             string ff = string.IsNullOrEmpty(Note.FontFamily) ? "Microsoft YaHei UI" : Note.FontFamily;
             double fs = Note.FontSize < 10 ? 14 : Note.FontSize;
-            _editor.FontFamily = new FontFamily(ff);
-            _editor.FontSize = fs;
-            _editor.Document.FontFamily = new FontFamily(ff);
-            _editor.Document.FontSize = fs;
-            if (updateExistingDocument)
+            FontFamily family = new FontFamily(ff);
+            for (int i = 0; i < _pageEditors.Count; i++)
             {
-                bool prevDoc = _isLoading;
-                _isLoading = true;
-                try
+                RichTextBox ed = _pageEditors[i];
+                ed.FontFamily = family;
+                ed.FontSize = fs;
+                ed.Document.FontFamily = family;
+                ed.Document.FontSize = fs;
+                if (updateExistingDocument)
                 {
-                    TextRange all = new TextRange(_editor.Document.ContentStart, _editor.Document.ContentEnd);
-                    all.ApplyPropertyValue(TextElement.FontSizeProperty, fs);
-                    all.ApplyPropertyValue(TextElement.FontFamilyProperty, new FontFamily(ff));
-                }
-                finally
-                {
-                    _isLoading = prevDoc;
+                    bool prevDoc = _isLoading;
+                    _isLoading = true;
+                    try
+                    {
+                        TextRange all = new TextRange(ed.Document.ContentStart, ed.Document.ContentEnd);
+                        all.ApplyPropertyValue(TextElement.FontSizeProperty, fs);
+                        all.ApplyPropertyValue(TextElement.FontFamilyProperty, family);
+                    }
+                    finally
+                    {
+                        _isLoading = prevDoc;
+                    }
                 }
             }
             ApplyLineSpacing();
@@ -970,14 +2241,25 @@ namespace DesktopStickyNotes
         {
             double ls = (Note.LineSpacing < 1.0 || Note.LineSpacing > 2.6) ? 1.5 : Note.LineSpacing;
             Note.LineSpacing = Math.Round(ls, 1);
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                ApplyLineSpacingToEditor(_pageEditors[i]);
+            }
+            if (_lineSpacingLabel != null) _lineSpacingLabel.Text = ls.ToString("0.0") + "x";
+        }
+
+        private void ApplyLineSpacingToEditor(RichTextBox ed)
+        {
+            if (ed == null) return;
+            double ls = (Note.LineSpacing < 1.0 || Note.LineSpacing > 2.6) ? 1.5 : Note.LineSpacing;
             double fs = Note.FontSize < 10 ? 14 : Note.FontSize;
             double lh = Math.Round(fs * ls, 1);
             double paraBottom = Math.Max(0, Math.Round((ls - 1.0) * 6.0, 1));
 
-            _editor.Document.LineHeight = lh;
-            _editor.Document.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+            ed.Document.LineHeight = lh;
+            ed.Document.LineStackingStrategy = LineStackingStrategy.MaxHeight;
 
-            List<Block> blocks = new List<Block>(_editor.Document.Blocks);
+            List<Block> blocks = new List<Block>(ed.Document.Blocks);
             for (int i = 0; i < blocks.Count; i++)
             {
                 Paragraph p = blocks[i] as Paragraph;
@@ -987,8 +2269,6 @@ namespace DesktopStickyNotes
                     p.Margin = new Thickness(0, 0, 0, paraBottom);
                 }
             }
-
-            if (_lineSpacingLabel != null) _lineSpacingLabel.Text = ls.ToString("0.0") + "x";
         }
 
         private void CollectRunsFromInlines(InlineCollection inlines, List<Run> runs)
@@ -1025,13 +2305,16 @@ namespace DesktopStickyNotes
             _isLoading = true;
             try
             {
-                // Snapshot all Run nodes first before mutating any Run.Text (prevents TextElementEnumerator invalidation)
+                // Snapshot all Run nodes across all pages first before mutating any Run.Text (prevents TextElementEnumerator invalidation)
                 List<Run> runs = new List<Run>();
-                foreach (Block block in _editor.Document.Blocks)
+                for (int eIdx = 0; eIdx < _pageEditors.Count; eIdx++)
                 {
-                    Paragraph p = block as Paragraph;
-                    if (p == null) continue;
-                    CollectRunsFromInlines(p.Inlines, runs);
+                    foreach (Block block in _pageEditors[eIdx].Document.Blocks)
+                    {
+                        Paragraph p = block as Paragraph;
+                        if (p == null) continue;
+                        CollectRunsFromInlines(p.Inlines, runs);
+                    }
                 }
 
                 for (int rIdx = 0; rIdx < runs.Count; rIdx++)
@@ -1079,7 +2362,32 @@ namespace DesktopStickyNotes
             _isLoading = true;
             try
             {
+                bool hasSelection = (_editor != null && _editor.Selection != null && !_editor.Selection.IsEmpty);
                 double fs = Note.FontSize < 10 ? 14 : Note.FontSize;
+                if (hasSelection)
+                {
+                    object selFs = _editor.Selection.GetPropertyValue(TextElement.FontSizeProperty);
+                    if (selFs is double)
+                    {
+                        double sfs = Math.Round((double)selFs);
+                        if (sfs >= 10 && sfs <= 36) fs = sfs;
+                    }
+                }
+
+                if (_typoScopeLabel != null)
+                {
+                    if (hasSelection)
+                    {
+                        _typoScopeLabel.Text = "🎯 当前仅调整选中文字（字号 / 行距）";
+                        _typoScopeLabel.Foreground = UiStyles.Brush("#D97706");
+                    }
+                    else
+                    {
+                        _typoScopeLabel.Text = "📄 调整整篇（选中文字可局部调字号）";
+                        _typoScopeLabel.Foreground = UiStyles.Brush("#6B7280");
+                    }
+                }
+
                 double ls = (Note.LineSpacing < 1.0 || Note.LineSpacing > 2.6) ? 1.5 : Note.LineSpacing;
                 int cs = Math.Max(0, Math.Min(4, Note.LetterSpacing));
 
@@ -1096,6 +2404,25 @@ namespace DesktopStickyNotes
             }
         }
 
+        private List<Paragraph> GetParagraphsInSelection()
+        {
+            List<Paragraph> result = new List<Paragraph>();
+            if (_editor == null || _editor.Selection == null || _editor.Selection.IsEmpty) return result;
+            TextPointer selStart = _editor.Selection.Start;
+            TextPointer selEnd = _editor.Selection.End;
+            List<Block> blocks = new List<Block>(_editor.Document.Blocks);
+            for (int i = 0; i < blocks.Count; i++)
+            {
+                Paragraph p = blocks[i] as Paragraph;
+                if (p == null) continue;
+                if (p.ContentEnd.CompareTo(selStart) >= 0 && p.ContentStart.CompareTo(selEnd) <= 0)
+                {
+                    result.Add(p);
+                }
+            }
+            return result;
+        }
+
         private void OnOpenTypographyPopup(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
@@ -1106,7 +2433,37 @@ namespace DesktopStickyNotes
         private void OnFontSizeSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_isLoading) return;
-            Note.FontSize = Math.Round(_fontSizeSlider.Value);
+            double newFs = Math.Round(_fontSizeSlider.Value);
+            if (_typoFontSizeLabel != null) _typoFontSizeLabel.Text = ((int)newFs) + " px";
+
+            if (_editor != null && _editor.Selection != null && !_editor.Selection.IsEmpty)
+            {
+                bool prevLoading = _isLoading;
+                _isLoading = true;
+                try
+                {
+                    _editor.Document.LineStackingStrategy = LineStackingStrategy.MaxHeight;
+                    _editor.Selection.ApplyPropertyValue(TextElement.FontSizeProperty, newFs);
+                    double ls = (Note.LineSpacing < 1.0 || Note.LineSpacing > 2.6) ? 1.5 : Note.LineSpacing;
+                    double minLh = Math.Round(newFs * ls, 1);
+                    List<Paragraph> paras = GetParagraphsInSelection();
+                    for (int i = 0; i < paras.Count; i++)
+                    {
+                        if (double.IsNaN(paras[i].LineHeight) || paras[i].LineHeight < minLh)
+                        {
+                            paras[i].LineHeight = minLh;
+                        }
+                    }
+                }
+                finally
+                {
+                    _isLoading = prevLoading;
+                }
+                ScheduleSave();
+                return;
+            }
+
+            Note.FontSize = newFs;
             ApplyFont(true);
             ScheduleSave();
         }
@@ -1114,7 +2471,27 @@ namespace DesktopStickyNotes
         private void OnLineSpacingSliderChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
         {
             if (_isLoading) return;
-            Note.LineSpacing = Math.Round(_lineSpacingSlider.Value, 1);
+            double newLs = Math.Round(_lineSpacingSlider.Value, 1);
+            if (_lineSpacingLabel != null) _lineSpacingLabel.Text = newLs.ToString("0.0") + "x";
+
+            if (_editor != null && _editor.Selection != null && !_editor.Selection.IsEmpty)
+            {
+                double baseFs = Note.FontSize < 10 ? 14 : Note.FontSize;
+                object selFs = _editor.Selection.GetPropertyValue(TextElement.FontSizeProperty);
+                if (selFs is double) baseFs = (double)selFs;
+                double lh = Math.Round(baseFs * newLs, 1);
+                double paraBottom = Math.Max(0, Math.Round((newLs - 1.0) * 6.0, 1));
+                List<Paragraph> paras = GetParagraphsInSelection();
+                for (int i = 0; i < paras.Count; i++)
+                {
+                    paras[i].LineHeight = lh;
+                    paras[i].Margin = new Thickness(0, 0, 0, paraBottom);
+                }
+                ScheduleSave();
+                return;
+            }
+
+            Note.LineSpacing = newLs;
             ApplyLineSpacing();
             ScheduleSave();
         }
@@ -1148,8 +2525,12 @@ namespace DesktopStickyNotes
 
         private void ApplyLockState()
         {
-            _editor.IsReadOnly = Note.IsLocked;
-            _toolbarBorder.Visibility = Note.IsLocked ? Visibility.Collapsed : Visibility.Visible;
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                _pageEditors[i].IsReadOnly = Note.IsLocked;
+            }
+            if (_toolbarBorder != null)
+                _toolbarBorder.Visibility = Note.IsLocked ? Visibility.Collapsed : Visibility.Visible;
             _lockButton.Content = Note.IsLocked ? "🔒" : "🔓";
             _lockBadge.Visibility = Note.IsLocked ? Visibility.Visible : Visibility.Collapsed;
             RewireCheckBoxesAndImages();
@@ -1184,15 +2565,24 @@ namespace DesktopStickyNotes
 
         public void UpdateCategoryUI()
         {
+            Note.EnsureSectionsInitialized();
             if (Note.IsLinkedDoc)
             {
                 string docName = string.IsNullOrEmpty(Note.Title) ? "关联笔记" : Note.Title;
-                _categoryBadge.Text = "📒 " + docName;
                 Title = docName;
+                if (Note.Sections.Count > 0 && string.IsNullOrEmpty(Note.Sections[0].Id))
+                {
+                    Note.Sections[0].Title = docName;
+                }
+                RebuildSectionTabsUI();
                 return;
             }
             string cat = string.IsNullOrEmpty(Note.Category) ? "日常" : Note.Category;
-            _categoryBadge.Text = cat;
+            if (Note.Sections.Count == 1 && string.IsNullOrEmpty(Note.Sections[0].Id))
+            {
+                Note.Sections[0].Title = cat;
+            }
+            RebuildSectionTabsUI();
             if (_categoryCombo != null)
             {
                 bool prevLoading = _isLoading;
@@ -1410,7 +2800,7 @@ namespace DesktopStickyNotes
             TextSelection sel = _editor.Selection;
             if (!sel.IsEmpty)
             {
-                object val = string.IsNullOrEmpty(hex) ? DependencyProperty.UnsetValue : (object)BrushFromHex(hex);
+                Brush val = string.IsNullOrEmpty(hex) ? (Brush)Brushes.Transparent : BrushFromHex(hex);
                 sel.ApplyPropertyValue(TextElement.BackgroundProperty, val);
             }
             _editor.Focus();
@@ -1501,8 +2891,19 @@ namespace DesktopStickyNotes
 
         private void OnToggleLock(object sender, RoutedEventArgs e)
         {
+            SaveNow();
             Note.IsLocked = !Note.IsLocked;
-            ApplyLockState();
+            _isLoading = true;
+            try
+            {
+                RebuildSectionTabsUI();
+                RebuildPagesUI();
+                ApplyLockState();
+            }
+            finally
+            {
+                _isLoading = false;
+            }
             SaveMetadataImmediate();
         }
 
@@ -1641,13 +3042,25 @@ namespace DesktopStickyNotes
 
         public void SaveNow()
         {
-            if (_isLoading) return;
+            if (_isLoading || _pageEditors.Count == 0) return;
             try
             {
-                Note.ParagraphTodoStates = ExtractParagraphTodoStates(_editor.Document);
-                Note.PlainText = ExtractPlainText(_editor.Document);
+                NoteSectionInfo sec = ActiveSection;
+                for (int i = 0; i < _pageEditors.Count; i++)
+                {
+                    SetSavedTodoStatesForPage(i, ExtractParagraphTodoStates(_pageEditors[i].Document));
+                    _storage.SaveFlowDocument(Note.Id, sec.Id, i, _pageEditors[i].Document);
+                }
+                sec.PageCount = _pageEditors.Count;
+                sec.CurrentPageIndex = _currentPageIndex;
+                if (string.IsNullOrEmpty(sec.Id))
+                {
+                    Note.PageCount = sec.PageCount;
+                    Note.CurrentPageIndex = sec.CurrentPageIndex;
+                }
+                Note.CurrentSectionIndex = _currentSectionIndex;
+                UpdateNotePlainTextSummary();
                 Note.UpdatedAtIso = DateTime.Now.ToString("o");
-                _storage.SaveFlowDocument(Note.Id, _editor.Document);
                 _controller.NotifyNoteUpdated(Note);
             }
             catch { }

@@ -120,13 +120,35 @@ namespace DesktopStickyNotes
 
         public string GetContentPath(string noteId)
         {
-            return Path.Combine(ContentDir, noteId + ".xamlpkg");
+            return GetContentPath(noteId, 0);
+        }
+
+        public string GetContentPath(string noteId, int pageIndex)
+        {
+            if (pageIndex <= 0) return Path.Combine(ContentDir, noteId + ".xamlpkg");
+            return Path.Combine(ContentDir, noteId + "_p" + pageIndex + ".xamlpkg");
+        }
+
+        public string GetContentPath(string noteId, string sectionId, int pageIndex)
+        {
+            if (string.IsNullOrEmpty(sectionId)) return GetContentPath(noteId, pageIndex);
+            return Path.Combine(ContentDir, noteId + "__sec_" + sectionId + "_p" + Math.Max(0, pageIndex) + ".xamlpkg");
         }
 
         public void SaveFlowDocument(string noteId, FlowDocument doc)
         {
+            SaveFlowDocument(noteId, "", 0, doc);
+        }
+
+        public void SaveFlowDocument(string noteId, int pageIndex, FlowDocument doc)
+        {
+            SaveFlowDocument(noteId, "", pageIndex, doc);
+        }
+
+        public void SaveFlowDocument(string noteId, string sectionId, int pageIndex, FlowDocument doc)
+        {
             EnsureDirectories();
-            string path = GetContentPath(noteId);
+            string path = GetContentPath(noteId, sectionId, pageIndex);
             string tempPath = path + ".tmp";
             TextRange range = new TextRange(doc.ContentStart, doc.ContentEnd);
             byte[] data;
@@ -141,7 +163,17 @@ namespace DesktopStickyNotes
 
         public bool LoadFlowDocument(string noteId, FlowDocument doc)
         {
-            string path = GetContentPath(noteId);
+            return LoadFlowDocument(noteId, "", 0, doc);
+        }
+
+        public bool LoadFlowDocument(string noteId, int pageIndex, FlowDocument doc)
+        {
+            return LoadFlowDocument(noteId, "", pageIndex, doc);
+        }
+
+        public bool LoadFlowDocument(string noteId, string sectionId, int pageIndex, FlowDocument doc)
+        {
+            string path = GetContentPath(noteId, sectionId, pageIndex);
             if (!File.Exists(path)) return false;
             try
             {
@@ -158,12 +190,132 @@ namespace DesktopStickyNotes
             }
         }
 
+        public void SaveRawXamlPackage(string noteId, int pageIndex, byte[] data)
+        {
+            SaveRawXamlPackage(noteId, "", pageIndex, data);
+        }
+
+        public void SaveRawXamlPackage(string noteId, string sectionId, int pageIndex, byte[] data)
+        {
+            EnsureDirectories();
+            string path = GetContentPath(noteId, sectionId, pageIndex);
+            if (data == null || data.Length == 0)
+            {
+                try { if (File.Exists(path)) File.Delete(path); } catch { }
+                return;
+            }
+            string tempPath = path + ".tmp";
+            File.WriteAllBytes(tempPath, data);
+            SafeAtomicReplace(tempPath, path);
+        }
+
+        public void TrimExtraPageFiles(string noteId, int validPageCount)
+        {
+            TrimExtraPageFiles(noteId, "", validPageCount);
+        }
+
+        public void TrimExtraPageFiles(string noteId, string sectionId, int validPageCount)
+        {
+            try
+            {
+                if (!Directory.Exists(ContentDir)) return;
+                if (string.IsNullOrEmpty(sectionId))
+                {
+                    int minKeep = Math.Max(1, validPageCount);
+                    string prefix = noteId + "_p";
+                    string[] extra = Directory.GetFiles(ContentDir, noteId + "_p*.xamlpkg");
+                    for (int i = 0; i < extra.Length; i++)
+                    {
+                        string name = Path.GetFileNameWithoutExtension(extra[i]);
+                        if (name != null && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string numPart = name.Substring(prefix.Length);
+                            int idx;
+                            if (int.TryParse(numPart, out idx) && idx >= minKeep)
+                            {
+                                try { File.Delete(extra[i]); } catch { }
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    int minKeep = Math.Max(0, validPageCount);
+                    string prefix = noteId + "__sec_" + sectionId + "_p";
+                    string[] extra = Directory.GetFiles(ContentDir, prefix + "*.xamlpkg");
+                    for (int i = 0; i < extra.Length; i++)
+                    {
+                        string name = Path.GetFileNameWithoutExtension(extra[i]);
+                        if (name != null && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        {
+                            string numPart = name.Substring(prefix.Length);
+                            int idx;
+                            if (int.TryParse(numPart, out idx) && idx >= minKeep)
+                            {
+                                try { File.Delete(extra[i]); } catch { }
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        public void DeleteSectionContent(string noteId, string sectionId)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(sectionId))
+                {
+                    string p0 = GetContentPath(noteId, 0);
+                    if (File.Exists(p0)) File.Delete(p0);
+                    TrimExtraPageFiles(noteId, "", 1);
+                }
+                else
+                {
+                    TrimExtraPageFiles(noteId, sectionId, 0);
+                }
+            }
+            catch { }
+        }
+
+        public void DeletePageContentAndShift(string noteId, int pageIndex, int totalPages)
+        {
+            try
+            {
+                string delPath = GetContentPath(noteId, pageIndex);
+                if (File.Exists(delPath)) File.Delete(delPath);
+
+                for (int i = pageIndex + 1; i < totalPages; i++)
+                {
+                    string src = GetContentPath(noteId, i);
+                    string dst = GetContentPath(noteId, i - 1);
+                    if (File.Exists(dst)) File.Delete(dst);
+                    if (File.Exists(src)) File.Move(src, dst);
+                }
+            }
+            catch { }
+        }
+
         public void DeleteNoteContent(string noteId)
         {
-            string path = GetContentPath(noteId);
+            string path = GetContentPath(noteId, 0);
             try
             {
                 if (File.Exists(path)) File.Delete(path);
+                if (Directory.Exists(ContentDir))
+                {
+                    string[] extra = Directory.GetFiles(ContentDir, noteId + "_p*.xamlpkg");
+                    for (int i = 0; i < extra.Length; i++)
+                    {
+                        try { File.Delete(extra[i]); } catch { }
+                    }
+                    string[] secFiles = Directory.GetFiles(ContentDir, noteId + "__sec_*.xamlpkg");
+                    for (int i = 0; i < secFiles.Length; i++)
+                    {
+                        try { File.Delete(secFiles[i]); } catch { }
+                    }
+                }
             }
             catch { }
         }
@@ -207,15 +359,47 @@ namespace DesktopStickyNotes
             for (int i = 0; i < store.Notes.Count; i++)
             {
                 NoteItem n = store.Notes[i];
-                string path = GetContentPath(n.Id);
-                if (File.Exists(path))
+                if (n.Sections != null && n.Sections.Count > 0)
                 {
-                    byte[] bytes = File.ReadAllBytes(path);
-                    pkg.Contents.Add(new BackupNoteContent
+                    for (int s = 0; s < n.Sections.Count; s++)
                     {
-                        NoteId = n.Id,
-                        XamlPackageBase64 = Convert.ToBase64String(bytes)
-                    });
+                        NoteSectionInfo sec = n.Sections[s];
+                        int pc = sec.GetEffectivePageCount();
+                        for (int p = 0; p < pc; p++)
+                        {
+                            string path = GetContentPath(n.Id, sec.Id, p);
+                            if (File.Exists(path))
+                            {
+                                byte[] bytes = File.ReadAllBytes(path);
+                                pkg.Contents.Add(new BackupNoteContent
+                                {
+                                    NoteId = n.Id,
+                                    SectionId = sec.Id ?? "",
+                                    PageIndex = p,
+                                    XamlPackageBase64 = Convert.ToBase64String(bytes)
+                                });
+                            }
+                        }
+                    }
+                }
+                else
+                {
+                    int pc = n.GetEffectivePageCount();
+                    for (int p = 0; p < pc; p++)
+                    {
+                        string path = GetContentPath(n.Id, p);
+                        if (File.Exists(path))
+                        {
+                            byte[] bytes = File.ReadAllBytes(path);
+                            pkg.Contents.Add(new BackupNoteContent
+                            {
+                                NoteId = n.Id,
+                                SectionId = "",
+                                PageIndex = p,
+                                XamlPackageBase64 = Convert.ToBase64String(bytes)
+                            });
+                        }
+                    }
                 }
             }
 
@@ -248,7 +432,7 @@ namespace DesktopStickyNotes
                         if (!string.IsNullOrEmpty(c.NoteId) && !string.IsNullOrEmpty(c.XamlPackageBase64))
                         {
                             byte[] raw = Convert.FromBase64String(c.XamlPackageBase64);
-                            File.WriteAllBytes(GetContentPath(c.NoteId), raw);
+                            File.WriteAllBytes(GetContentPath(c.NoteId, c.SectionId, c.PageIndex), raw);
                         }
                     }
                 }

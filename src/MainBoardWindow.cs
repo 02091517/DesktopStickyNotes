@@ -10,6 +10,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -18,6 +19,7 @@ namespace DesktopStickyNotes
     public class MainBoardWindow : Window
     {
         private enum DockSide { None, Left, Right, Top }
+        private enum BoardSection { Notes, Todos }
         private enum BoardView { Notes, Todo, Active, Completed, Timeline, Trash }
 
         private readonly AppController _controller;
@@ -25,7 +27,13 @@ namespace DesktopStickyNotes
 
         private Border _outerBorder;
         private Border _headerBorder;
+        private Border _brandBadge;
         private TextBlock _titleText;
+        private TextBlock _dateSubText;
+        private Border _headerDivider;
+        private Border _sectionSwitchBorder;
+        private Button _secNotesBtn;
+        private Button _secTodosBtn;
         private Border _searchContainer;
         private TextBox _searchBox;
         private TextBlock _searchPlaceholder;
@@ -39,10 +47,13 @@ namespace DesktopStickyNotes
         private StackPanel _listPanel;
         private TextBlock _footerStatus;
 
+        private Button _searchBtn;
+        private Button _calBtn;
         private Button _pinBtn;
         private Button _dockBtn;
         private Button _themeBtn;
         private Button _toolsBtn;
+        private Button _closeBtn;
         private Popup _themePopup;
         private Popup _toolsPopup;
         private Slider _opacitySlider;
@@ -59,7 +70,16 @@ namespace DesktopStickyNotes
         private bool _isDraggingCat;
         private bool _catOrderChanged;
         private bool _suppressNextCatClick;
-        private BoardView _currentView = BoardView.Todo;
+
+        private Point _cardDragStart;
+        private NoteItem _cardDragNote;
+        private Border _cardDragBorder;
+        private bool _isDraggingCard;
+        private bool _cardOrderChanged;
+        private bool _suppressNextCardDblClick;
+
+        private BoardSection _currentSection = BoardSection.Notes;
+        private BoardView _currentView = BoardView.Notes;
         private bool _isLoading;
         private bool _allowClose;
         private HwndSource _hwndSource;
@@ -132,12 +152,21 @@ namespace DesktopStickyNotes
             Deactivated += delegate
             {
                 EndCategoryDrag();
+                EndCardDrag();
                 if (_themePopup != null) _themePopup.IsOpen = false;
                 if (_toolsPopup != null) _toolsPopup.IsOpen = false;
                 if (Mouse.Captured != null) Mouse.Capture(null);
             };
-            PreviewMouseMove += OnWindowPreviewMouseMoveForCatDrag;
-            PreviewMouseLeftButtonUp += delegate { EndCategoryDrag(); };
+            PreviewMouseMove += delegate(object s, MouseEventArgs e)
+            {
+                OnWindowPreviewMouseMoveForCatDrag(s, e);
+                OnWindowPreviewMouseMoveForCardDrag(s, e);
+            };
+            PreviewMouseLeftButtonUp += delegate
+            {
+                EndCategoryDrag();
+                EndCardDrag();
+            };
             Closing += OnWindowClosing;
         }
 
@@ -197,58 +226,190 @@ namespace DesktopStickyNotes
             };
 
             Grid mainGrid = new Grid();
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) }); // Header
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Search (collapsible)
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Quick Add
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Categories
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Sub-tabs
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // Undo banner
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // List
-            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) }); // Footer
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(58) }); // 0: Balanced Spacious Header
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 1: Top 2-Mode Switch (笔记便签 / 待办事项)
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 2: Search (collapsible)
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 3: Quick Add
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 4: Categories
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 5: Sub-tabs
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });   // 6: Undo banner
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 7: List
+            mainGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) }); // 8: Footer
 
-            // 1. Header
+            // 1. Executive Minimalist Header (Custom Vector Brand Lockup + Crisp Anti-Aliased Vector Icons)
             _headerBorder = new Border
             {
                 CornerRadius = new CornerRadius(15, 15, 0, 0),
+                BorderThickness = new Thickness(0, 0, 0, 1),
                 Cursor = Cursors.SizeAll
             };
             _headerBorder.MouseLeftButtonDown += OnHeaderMouseDown;
 
-            DockPanel headerDock = new DockPanel { Margin = new Thickness(12, 0, 8, 0), VerticalAlignment = VerticalAlignment.Center };
+            DockPanel headerDock = new DockPanel { Margin = new Thickness(15, 0, 12, 0), VerticalAlignment = VerticalAlignment.Center };
 
             StackPanel rightBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
             DockPanel.SetDock(rightBtns, Dock.Right);
 
-            Button searchBtn = CreateHeaderBtn("🔍", "搜索便签 (Ctrl+Alt+F)", OnToggleSearch);
-            Button calBtn = CreateHeaderBtn("📅", "打开日历月视图（农历/日程）", delegate { _controller.ShowCalendarWindow(); });
-            _themeBtn = CreateHeaderBtn("🎨", "切换皮肤、字体与透明度", OnToggleThemePopup);
-            _pinBtn = CreateHeaderBtn("📍", "切换层级：普通 / 置顶 / 嵌入桌面", OnCycleLayerMode);
-            _dockBtn = CreateHeaderBtn("❯", "收回至边缘胶囊队列（也可直接把面板拖到屏幕边缘松手收回）", OnTuckNowClick);
-            _toolsBtn = CreateHeaderBtn("⚙", "备份、导出、开机自启与快捷键", OnToggleToolsPopup);
-            Button closeBtn = CreateHeaderBtn("✕", "关闭总面板（保留边缘胶囊）", delegate { _controller.TuckMainBoardIntoQueue(EdgeDockSide.None); });
+            // Original 7 recognizable symbols redrawn as crisp HD 20x20 vector paths (zero jagged pixels)
+            _searchBtn = CreateVectorHeaderBtn(
+                "M 8.5,2.2 A 6.3,6.3 0 1 0 8.5,14.8 A 6.3,6.3 0 1 0 8.5,2.2 M 13.2,13.2 L 17.8,17.8",
+                "搜索便签 (Ctrl+Alt+F)", OnToggleSearch, false);
+            _calBtn = CreateVectorHeaderBtn(
+                "M 2.5,5.2 C 2.5,3.9 3.5,3 4.8,3 L 15.2,3 C 16.5,3 17.5,3.9 17.5,5.2 L 17.5,15.2 C 17.5,16.5 16.5,17.5 15.2,17.5 L 4.8,17.5 C 3.5,17.5 2.5,16.5 2.5,15.2 Z M 6.2,1.5 L 6.2,4.4 M 13.8,1.5 L 13.8,4.4 M 2.5,7.6 L 17.5,7.6 M 6.5,11 L 8.2,11 M 11.8,11 L 13.5,11 M 6.5,14.2 L 8.2,14.2 M 11.8,14.2 L 13.5,14.2",
+                "打开日历月视图（农历/日程）", delegate { _controller.ShowCalendarWindow(); }, false);
+            _themeBtn = CreateVectorHeaderBtn(
+                "M 10,2.2 C 5.5,2.2 2.2,5.6 2.2,10 C 2.2,14.4 5.6,17.8 10,17.8 C 11.5,17.8 12.6,16.8 12.6,15.5 C 12.6,14.8 12.3,14.3 12.3,13.8 C 12.3,13 13,12.4 13.8,12.4 L 15.2,12.4 C 16.8,12.4 17.8,11.2 17.8,9.6 C 17.8,5.4 14.3,2.2 10,2.2 Z M 6.4,8.6 A 0.7,0.7 0 1 0 6.4,10 A 0.7,0.7 0 1 0 6.4,8.6 M 8.8,5.6 A 0.7,0.7 0 1 0 8.8,7 A 0.7,0.7 0 1 0 8.8,5.6 M 12.5,5.9 A 0.7,0.7 0 1 0 12.5,7.3 A 0.7,0.7 0 1 0 12.5,5.9 M 14.4,8.8 A 0.7,0.7 0 1 0 14.4,10.2 A 0.7,0.7 0 1 0 14.4,8.8",
+                "切换皮肤、字体与透明度", OnToggleThemePopup, false);
+            _pinBtn = CreateVectorHeaderBtn(
+                "M 10,2.2 A 4,4 0 1 0 10,10.2 A 4,4 0 1 0 10,2.2 M 10,10.2 L 10,17.8",
+                "切换层级：普通 / 置顶 / 嵌入桌面", OnCycleLayerMode, false);
+            _dockBtn = CreateVectorHeaderBtn(
+                "M 7.2,4.2 L 13.2,10 L 7.2,15.8",
+                "收回至边缘胶囊队列（也可拖到屏幕边缘松手收回）", OnTuckNowClick, false);
+            _toolsBtn = CreateVectorHeaderBtn(
+                "M 10,6.6 A 3.4,3.4 0 1 0 10,13.4 A 3.4,3.4 0 1 0 10,6.6 M 10,2 L 10,4.2 M 10,15.8 L 10,18 M 2,10 L 4.2,10 M 15.8,10 L 18,10 M 4.3,4.3 L 5.9,5.9 M 14.1,14.1 L 15.7,15.7 M 15.7,4.3 L 14.1,5.9 M 5.9,14.1 L 4.3,15.7 M 10,4.2 A 5.8,5.8 0 1 0 10,15.8 A 5.8,5.8 0 1 0 10,4.2",
+                "备份、导出、开机自启与快捷键", OnToggleToolsPopup, false);
 
-            rightBtns.Children.Add(searchBtn);
-            rightBtns.Children.Add(calBtn);
+            _headerDivider = new Border
+            {
+                Width = 1,
+                Height = 14,
+                Margin = new Thickness(5, 0, 5, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+
+            _closeBtn = CreateVectorHeaderBtn(
+                "M 4.6,4.6 L 15.4,15.4 M 15.4,4.6 L 4.6,15.4",
+                "收起主面板（保留托盘与胶囊）", delegate { _controller.TuckMainBoardIntoQueue(EdgeDockSide.None); }, true);
+
+            rightBtns.Children.Add(_searchBtn);
+            rightBtns.Children.Add(_calBtn);
             rightBtns.Children.Add(_themeBtn);
             rightBtns.Children.Add(_pinBtn);
             rightBtns.Children.Add(_dockBtn);
             rightBtns.Children.Add(_toolsBtn);
-            rightBtns.Children.Add(closeBtn);
+            rightBtns.Children.Add(_headerDivider);
+            rightBtns.Children.Add(_closeBtn);
             headerDock.Children.Add(rightBtns);
 
+            // Left Brand Lockup: Generous Geometric Vector Mark + Grand Title + Subtle Date Caption
             StackPanel titlePanel = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+
+            _brandBadge = new Border
+            {
+                Width = 26,
+                Height = 26,
+                CornerRadius = new CornerRadius(7.5),
+                Margin = new Thickness(0, 0, 9, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = new Viewbox
+                {
+                    Width = 14,
+                    Height = 14,
+                    Child = new Canvas
+                    {
+                        Width = 16,
+                        Height = 16,
+                        Children =
+                        {
+                            new Path
+                            {
+                                Data = Geometry.Parse("M 3,2.5 L 13,2.5 C 13.6,2.5 14,2.9 14,3.5 L 14,10.2 L 10.2,14 L 3,14 C 2.4,14 2,13.6 2,13 L 2,3.5 C 2,2.9 2.4,2.5 3,2.5 Z M 9.8,14 L 9.8,10.4 C 9.8,10.1 10.1,9.8 10.4,9.8 L 14,9.8 M 5,6.2 L 11,6.2 M 5,9.2 L 8.2,9.2"),
+                                Stroke = Brushes.White,
+                                StrokeThickness = 1.6,
+                                StrokeStartLineCap = PenLineCap.Round,
+                                StrokeEndLineCap = PenLineCap.Round,
+                                StrokeLineJoin = PenLineJoin.Round
+                            }
+                        }
+                    }
+                }
+            };
+            titlePanel.Children.Add(_brandBadge);
+
             _titleText = new TextBlock
             {
-                Text = "✦ 桌面便签",
-                FontSize = 14.5,
-                FontWeight = FontWeights.SemiBold,
+                Text = "桌面便签",
+                FontSize = 15.5,
+                FontWeight = FontWeights.Bold,
                 VerticalAlignment = VerticalAlignment.Center
             };
             titlePanel.Children.Add(_titleText);
+
+            DateTime today = DateTime.Now;
+            _dateSubText = new TextBlock
+            {
+                Text = string.Format("{0}/{1}", today.Month, today.Day),
+                FontSize = 11,
+                FontWeight = FontWeights.Medium,
+                Opacity = 0.55,
+                Margin = new Thickness(6, 2, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            titlePanel.Children.Add(_dateSubText);
+
             headerDock.Children.Add(titlePanel);
             _headerBorder.Child = headerDock;
             Grid.SetRow(_headerBorder, 0);
             mainGrid.Children.Add(_headerBorder);
+
+            // 1.5 Top-Level 2-Mode Workspace Switcher (笔记便签 | 待办事项) - sleek compact bar
+            _sectionSwitchBorder = new Border
+            {
+                CornerRadius = new CornerRadius(8),
+                Margin = new Thickness(12, 6, 12, 0),
+                Padding = new Thickness(2)
+            };
+            Grid secSwitchGrid = new Grid();
+            secSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            secSwitchGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            _secNotesBtn = new Button
+            {
+                Content = "📝 笔记便签",
+                Height = 24,
+                FontSize = 11.5,
+                Margin = new Thickness(0, 0, 1.5, 0),
+                ToolTip = "切换到「笔记便签」板块（独立管理笔记分类与内容）"
+            };
+            _secNotesBtn.Click += delegate
+            {
+                if (_currentSection != BoardSection.Notes || _currentView != BoardView.Notes)
+                {
+                    _currentSection = BoardSection.Notes;
+                    _selectedCategory = "全部";
+                    _currentView = BoardView.Notes;
+                    RefreshAll();
+                }
+            };
+            Grid.SetColumn(_secNotesBtn, 0);
+            secSwitchGrid.Children.Add(_secNotesBtn);
+
+            _secTodosBtn = new Button
+            {
+                Content = "✅ 待办事项",
+                Height = 24,
+                FontSize = 11.5,
+                Margin = new Thickness(1.5, 0, 0, 0),
+                ToolTip = "切换到「待办事项」板块（管理待办/进行中/已完成任务）"
+            };
+            _secTodosBtn.Click += delegate
+            {
+                if (_currentSection != BoardSection.Todos || _currentView == BoardView.Notes)
+                {
+                    _currentSection = BoardSection.Todos;
+                    _selectedCategory = "全部";
+                    if (_currentView == BoardView.Notes || _currentView == BoardView.Trash)
+                        _currentView = BoardView.Todo;
+                    RefreshAll();
+                }
+            };
+            Grid.SetColumn(_secTodosBtn, 1);
+            secSwitchGrid.Children.Add(_secTodosBtn);
+
+            _sectionSwitchBorder.Child = secSwitchGrid;
+            Grid.SetRow(_sectionSwitchBorder, 1);
+            mainGrid.Children.Add(_sectionSwitchBorder);
 
             // 2. Collapsible Search Box
             _searchContainer = new Border
@@ -282,15 +443,15 @@ namespace DesktopStickyNotes
             searchGrid.Children.Add(_searchBox);
             searchGrid.Children.Add(_searchPlaceholder);
             _searchContainer.Child = searchGrid;
-            Grid.SetRow(_searchContainer, 1);
+            Grid.SetRow(_searchContainer, 2);
             mainGrid.Children.Add(_searchContainer);
 
-            // 3. Quick-Add Bar (Jingyeqian signature)
+            // 3. Quick-Add Bar (compact sleek input)
             _quickAddBorder = new Border
             {
-                CornerRadius = new CornerRadius(11),
-                Margin = new Thickness(12, 10, 12, 6),
-                Padding = new Thickness(10, 5, 6, 5)
+                CornerRadius = new CornerRadius(9),
+                Margin = new Thickness(12, 5, 12, 5),
+                Padding = new Thickness(9, 3, 5, 3)
             };
             DockPanel qaDock = new DockPanel();
             StackPanel qaBtns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -300,12 +461,12 @@ namespace DesktopStickyNotes
             {
                 Content = "＋",
                 ToolTip = "添加便签 (Enter)",
-                Width = 26,
-                Height = 26,
-                FontSize = 14,
+                Width = 22,
+                Height = 22,
+                FontSize = 12.5,
                 FontWeight = FontWeights.Bold,
                 Margin = new Thickness(4, 0, 2, 0),
-                Style = UiStyles.CreatePillButtonStyle(UiStyles.Brush("#D97706"), UiStyles.Brush("#B45309"), Brushes.White, null, 8)
+                Style = UiStyles.CreatePillButtonStyle(UiStyles.Brush("#D97706"), UiStyles.Brush("#B45309"), Brushes.White, null, 6)
             };
             addBtn.Click += delegate { CommitQuickAdd(); };
 
@@ -313,15 +474,27 @@ namespace DesktopStickyNotes
             {
                 Content = "🗗",
                 ToolTip = "新建独立贴纸窗口（支持富文本/加粗/贴图）",
-                Width = 26,
-                Height = 26,
-                FontSize = 12,
+                Width = 22,
+                Height = 22,
+                FontSize = 11,
                 Margin = new Thickness(2, 0, 0, 0),
-                Style = UiStyles.CreateIconButtonStyle(8)
+                Style = UiStyles.CreateIconButtonStyle(6)
             };
             popNewBtn.Click += delegate
             {
-                string cat = _selectedCategory == "全部" ? "日常" : _selectedCategory;
+                string cat;
+                if (_currentSection == BoardSection.Notes)
+                {
+                    cat = (_selectedCategory != "全部" && _controller.IsNoteOnlyCategory(_selectedCategory))
+                        ? _selectedCategory
+                        : (_controller.GetFirstNoteOnlyCategory() ?? "日常笔记");
+                    _controller.EnsureCategoryExists(cat);
+                    _controller.SetCategoryNoteOnly(cat, true);
+                }
+                else
+                {
+                    cat = _selectedCategory == "全部" ? _controller.GetFirstTodoCategory() : _selectedCategory;
+                }
                 _controller.CreateNewNote(null, null, cat, null, true);
                 RefreshAll();
             };
@@ -332,10 +505,10 @@ namespace DesktopStickyNotes
             Grid qaInputGrid = new Grid();
             _quickAddBox = new TextBox
             {
-                Height = 26,
+                Height = 22,
                 BorderThickness = new Thickness(0),
                 Background = Brushes.Transparent,
-                FontSize = 13,
+                FontSize = 12,
                 VerticalContentAlignment = VerticalAlignment.Center
             };
             _quickAddBox.TextChanged += delegate
@@ -352,8 +525,8 @@ namespace DesktopStickyNotes
             };
             _quickAddPlaceholder = new TextBlock
             {
-                Text = "记一笔或写待办，回车快速保存...",
-                FontSize = 12.5,
+                Text = "记一条新笔记，回车快速保存...",
+                FontSize = 11.5,
                 IsHitTestVisible = false,
                 VerticalAlignment = VerticalAlignment.Center
             };
@@ -361,21 +534,21 @@ namespace DesktopStickyNotes
             qaInputGrid.Children.Add(_quickAddPlaceholder);
             qaDock.Children.Add(qaInputGrid);
             _quickAddBorder.Child = qaDock;
-            Grid.SetRow(_quickAddBorder, 2);
+            Grid.SetRow(_quickAddBorder, 3);
             mainGrid.Children.Add(_quickAddBorder);
 
             // 4. Category Pills
             _categoryPanel = new WrapPanel { Margin = new Thickness(12, 2, 12, 4) };
-            Grid.SetRow(_categoryPanel, 3);
+            Grid.SetRow(_categoryPanel, 4);
             mainGrid.Children.Add(_categoryPanel);
 
-            // 5. Sub-tabs (Active / Completed / Timeline / Trash)
+            // 5. Sub-tabs (Section-scoped)
             _viewTabsPanel = new StackPanel
             {
                 Orientation = Orientation.Horizontal,
                 Margin = new Thickness(12, 2, 12, 6)
             };
-            Grid.SetRow(_viewTabsPanel, 4);
+            Grid.SetRow(_viewTabsPanel, 5);
             mainGrid.Children.Add(_viewTabsPanel);
 
             // 6. Undo Delete Banner
@@ -403,7 +576,7 @@ namespace DesktopStickyNotes
             _undoText = new TextBlock { FontSize = 11.5, Foreground = UiStyles.Brush("#92400E"), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
             undoDock.Children.Add(_undoText);
             _undoBanner.Child = undoDock;
-            Grid.SetRow(_undoBanner, 5);
+            Grid.SetRow(_undoBanner, 6);
             mainGrid.Children.Add(_undoBanner);
 
             // 7. Scrollable List
@@ -415,7 +588,7 @@ namespace DesktopStickyNotes
             };
             _listPanel = new StackPanel { Margin = new Thickness(2, 0, 6, 8) };
             sv.Content = _listPanel;
-            Grid.SetRow(sv, 6);
+            Grid.SetRow(sv, 7);
             mainGrid.Children.Add(sv);
 
             // 8. Footer
@@ -426,7 +599,7 @@ namespace DesktopStickyNotes
                 VerticalAlignment = VerticalAlignment.Center
             };
             footer.Child = _footerStatus;
-            Grid.SetRow(footer, 7);
+            Grid.SetRow(footer, 8);
             mainGrid.Children.Add(footer);
 
             _outerBorder.Child = mainGrid;
@@ -679,16 +852,36 @@ namespace DesktopStickyNotes
             return b;
         }
 
-        private Button CreateHeaderBtn(string content, string tip, RoutedEventHandler handler)
+        private Button CreateVectorHeaderBtn(string pathData, string tip, RoutedEventHandler handler, bool isDangerHover)
         {
+            Path iconPath = new Path
+            {
+                Data = Geometry.Parse(pathData),
+                StrokeThickness = 1.65,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                SnapsToDevicePixels = false
+            };
+            iconPath.SetBinding(Path.StrokeProperty, new System.Windows.Data.Binding("Foreground")
+            {
+                RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.FindAncestor, typeof(Button), 1)
+            });
+
+            Canvas cv = new Canvas { Width = 20, Height = 20 };
+            cv.Children.Add(iconPath);
+            Viewbox vb = new Viewbox { Width = 15.5, Height = 15.5, Child = cv };
+
             Button b = new Button
             {
-                Content = content,
+                Content = vb,
                 ToolTip = tip,
-                Width = 27,
-                Height = 27,
-                FontSize = 12.5,
-                Style = UiStyles.CreateIconButtonStyle(13)
+                Width = 30,
+                Height = 30,
+                Margin = new Thickness(1.5, 0, 1.5, 0),
+                Style = isDangerHover
+                    ? UiStyles.CreatePillButtonStyle(Brushes.Transparent, UiStyles.Brush(34, 220, 38, 38), UiStyles.Brush("#4B5563"), null, 8)
+                    : UiStyles.CreateIconButtonStyle(8)
             };
             b.Click += handler;
             return b;
@@ -741,8 +934,28 @@ namespace DesktopStickyNotes
             _outerBorder.Background = UiStyles.BrushWithAlpha(t.WindowBg, bgAlpha);
             _outerBorder.BorderBrush = UiStyles.BrushWithAlpha(t.BorderHex, Math.Min(1.0, bgAlpha + 0.18));
             _headerBorder.Background = UiStyles.BrushWithAlpha(t.HeaderBg, Math.Min(1.0, bgAlpha + 0.08));
+            _headerBorder.BorderBrush = UiStyles.BrushWithAlpha(t.BorderHex, 0.32);
             _titleText.Foreground = primaryFg;
             _titleText.FontFamily = ff;
+            if (_dateSubText != null)
+            {
+                _dateSubText.Foreground = secondaryFg;
+                _dateSubText.FontFamily = ff;
+            }
+            if (_brandBadge != null)
+            {
+                Color accentCol = (Color)ColorConverter.ConvertFromString(t.AccentHex);
+                Color lighterCol = Color.FromRgb(
+                    (byte)Math.Min(255, accentCol.R + 28),
+                    (byte)Math.Min(255, accentCol.G + 28),
+                    (byte)Math.Min(255, accentCol.B + 28));
+                _brandBadge.Background = new LinearGradientBrush(lighterCol, accentCol, new Point(0, 0), new Point(1, 1));
+            }
+            if (_headerDivider != null)
+                _headerDivider.Background = UiStyles.BrushWithAlpha(t.BorderHex, 0.55);
+
+            if (_sectionSwitchBorder != null)
+                _sectionSwitchBorder.Background = UiStyles.BrushWithAlpha(t.InputBg, Math.Min(1.0, bgAlpha + 0.12));
 
             _searchContainer.Background = UiStyles.BrushWithAlpha(t.InputBg, Math.Min(1.0, bgAlpha + 0.12));
             _searchBox.Foreground = primaryFg;
@@ -758,8 +971,12 @@ namespace DesktopStickyNotes
 
             _footerStatus.Foreground = secondaryFg;
 
-            _themeBtn.Foreground = primaryFg;
-            _toolsBtn.Foreground = primaryFg;
+            Brush iconFg = UiStyles.BrushWithAlpha(t.PrimaryText, 0.80);
+            if (_searchBtn != null) _searchBtn.Foreground = iconFg;
+            if (_calBtn != null) _calBtn.Foreground = iconFg;
+            if (_themeBtn != null) _themeBtn.Foreground = iconFg;
+            if (_toolsBtn != null) _toolsBtn.Foreground = iconFg;
+            if (_closeBtn != null) _closeBtn.Foreground = iconFg;
             ApplyLayerMode();
             UpdateDockButtonUI();
         }
@@ -783,14 +1000,12 @@ namespace DesktopStickyNotes
             if (m == NoteLayerMode.Topmost)
             {
                 Topmost = true;
-                _pinBtn.Content = "📌";
                 _pinBtn.Foreground = UiStyles.Brush("#DC2626");
                 _pinBtn.ToolTip = "当前：置顶显示（点击切换为嵌入桌面）";
             }
             else if (m == NoteLayerMode.DesktopPinned)
             {
                 Topmost = false;
-                _pinBtn.Content = "🖥";
                 _pinBtn.Foreground = UiStyles.Brush("#2563EB");
                 _pinBtn.ToolTip = "当前：嵌入桌面底层（点击切换为普通跟随）";
                 Win32Interop.SendToBottom(this);
@@ -798,8 +1013,7 @@ namespace DesktopStickyNotes
             else
             {
                 Topmost = false;
-                _pinBtn.Content = "📍";
-                _pinBtn.Foreground = UiStyles.Brush(t.PrimaryText);
+                _pinBtn.Foreground = UiStyles.BrushWithAlpha(t.PrimaryText, 0.80);
                 _pinBtn.ToolTip = "当前：普通跟随窗口（点击切换为置顶）";
             }
         }
@@ -807,17 +1021,59 @@ namespace DesktopStickyNotes
         private void UpdateDockButtonUI()
         {
             BoardThemePreset t = BoardThemePreset.GetById(_store.BoardThemeId);
-            _dockBtn.Foreground = GetPrimaryTextBrush(t);
+            _dockBtn.Foreground = UiStyles.BrushWithAlpha(t.PrimaryText, 0.80);
             _dockBtn.ToolTip = "点击立即贴边收成胶囊（把窗口拖到屏幕左/右/上边缘也会自动变胶囊）";
         }
 
         public void RefreshAll()
         {
             if (_autoStartCheck != null) _autoStartCheck.IsChecked = Win32Interop.IsAutoStartEnabled();
+            if (_quickAddPlaceholder != null)
+            {
+                _quickAddPlaceholder.Text = (_currentSection == BoardSection.Notes)
+                    ? "记一条新笔记，回车快速保存..."
+                    : "写一条新待办，回车快速添加...";
+            }
+            UpdateSectionSwitchUI();
             BuildCategoryPills();
             BuildViewTabs();
             RefreshUndoBanner();
             RefreshList();
+        }
+
+        private void UpdateSectionSwitchUI()
+        {
+            if (_secNotesBtn == null || _secTodosBtn == null) return;
+            BoardThemePreset t = BoardThemePreset.GetById(_store.BoardThemeId);
+
+            int notesCnt = 0, todosCnt = 0;
+            for (int i = 0; i < _store.Notes.Count; i++)
+            {
+                NoteItem n = _store.Notes[i];
+                if (n.IsDeleted || n.IsLinkedDoc || n.IsCompleted) continue;
+                if (_controller.IsNoteOnlyCategory(n.Category)) notesCnt++;
+                else todosCnt++;
+            }
+
+            bool notesActive = (_currentSection == BoardSection.Notes);
+            _secNotesBtn.Content = "📝 笔记便签" + (notesCnt > 0 ? (" " + notesCnt) : "");
+            _secNotesBtn.FontWeight = notesActive ? FontWeights.Bold : FontWeights.Medium;
+            _secNotesBtn.Style = UiStyles.CreatePillButtonStyle(
+                notesActive ? UiStyles.Brush(t.AccentHex) : Brushes.Transparent,
+                notesActive ? UiStyles.Brush(t.AccentHex) : UiStyles.BrushWithAlpha(t.CardBg, 0.55),
+                notesActive ? Brushes.White : GetSecondaryTextBrush(t),
+                null,
+                6);
+
+            bool todosActive = (_currentSection == BoardSection.Todos);
+            _secTodosBtn.Content = "✅ 待办事项" + (todosCnt > 0 ? (" " + todosCnt) : "");
+            _secTodosBtn.FontWeight = todosActive ? FontWeights.Bold : FontWeights.Medium;
+            _secTodosBtn.Style = UiStyles.CreatePillButtonStyle(
+                todosActive ? UiStyles.Brush(t.AccentHex) : Brushes.Transparent,
+                todosActive ? UiStyles.Brush(t.AccentHex) : UiStyles.BrushWithAlpha(t.CardBg, 0.55),
+                todosActive ? Brushes.White : GetSecondaryTextBrush(t),
+                null,
+                6);
         }
 
         private void BuildCategoryPills()
@@ -825,8 +1081,18 @@ namespace DesktopStickyNotes
             BoardThemePreset t = BoardThemePreset.GetById(_store.BoardThemeId);
             _categoryPanel.Children.Clear();
 
+            bool wantNoteCats = (_currentSection == BoardSection.Notes);
             List<string> cats = new List<string> { "全部" };
-            cats.AddRange(_controller.GetCategories());
+            List<string> allCats = _controller.GetCategories();
+            for (int i = 0; i < allCats.Count; i++)
+            {
+                if (_controller.IsNoteOnlyCategory(allCats[i]) == wantNoteCats)
+                    cats.Add(allCats[i]);
+            }
+
+            // Ensure _selectedCategory belongs to current section
+            if (_selectedCategory != "全部" && !cats.Contains(_selectedCategory))
+                _selectedCategory = "全部";
 
             for (int i = 0; i < cats.Count; i++)
             {
@@ -841,7 +1107,9 @@ namespace DesktopStickyNotes
                     Padding = new Thickness(9, 3, 9, 3),
                     Margin = new Thickness(0, 0, 5, 4),
                     FontSize = 11.5,
-                    ToolTip = isAll ? "显示全部分类" : ("点击筛选「" + cat + "」，按住可左右滑动排序"),
+                    ToolTip = isAll
+                        ? (wantNoteCats ? "显示全部笔记分类" : "显示全部待办分类")
+                        : ("点击筛选「" + cat + "」，按住可左右滑动排序，右键可管理"),
                     Style = UiStyles.CreatePillButtonStyle(
                         active ? UiStyles.Brush(t.AccentHex) : UiStyles.Brush(t.CardBg),
                         active ? UiStyles.Brush(t.AccentHex) : UiStyles.Brush(t.CardHoverBg),
@@ -857,13 +1125,6 @@ namespace DesktopStickyNotes
                         return;
                     }
                     _selectedCategory = cat;
-                    if (!isAll)
-                    {
-                        if (_controller.IsNoteOnlyCategory(cat))
-                            _currentView = BoardView.Notes;
-                        else if (_currentView == BoardView.Notes)
-                            _currentView = BoardView.Todo;
-                    }
                     RefreshAll();
                 };
 
@@ -887,13 +1148,13 @@ namespace DesktopStickyNotes
                     bool isNoteCat = _controller.IsNoteOnlyCategory(cat);
                     MenuItem toggleMode = new MenuItem
                     {
-                        Header = isNoteCat ? "🔄 改为「待办流程类」" : "📒 改为「独立笔记类」"
+                        Header = isNoteCat ? "🔄 移到「待办事项」板块" : "📒 移到「笔记便签」板块"
                     };
                     toggleMode.Click += delegate
                     {
                         _controller.SetCategoryNoteOnly(cat, !isNoteCat);
                         if (_selectedCategory == cat)
-                            _currentView = (!isNoteCat) ? BoardView.Notes : BoardView.Todo;
+                            _selectedCategory = "全部";
                         RefreshAll();
                     };
                     MenuItem delCat = new MenuItem { Header = "🗑 删除分类" };
@@ -921,7 +1182,7 @@ namespace DesktopStickyNotes
             Button addCatBtn = new Button
             {
                 Content = "＋",
-                ToolTip = "新建分类",
+                ToolTip = wantNoteCats ? "新建笔记分类" : "新建待办分类",
                 Padding = new Thickness(7, 2, 7, 2),
                 Margin = new Thickness(0, 0, 0, 4),
                 FontSize = 11.5,
@@ -996,14 +1257,19 @@ namespace DesktopStickyNotes
                             oldLefts[b] = b.TranslatePoint(new Point(0, 0), _categoryPanel).X;
                     }
 
-                    // Update data list in-place (category index = UI index - 1 because "全部" is at 0)
-                    int srcCatIdx = draggedUiIdx - 1;
-                    int dstCatIdx = i - 1;
-                    if (srcCatIdx >= 0 && srcCatIdx < _store.Categories.Count && dstCatIdx >= 0 && dstCatIdx < _store.Categories.Count)
+                    // Update data list in-place using real category names (safe when category bar is filtered by section!)
+                    string movingName = _catDragChip.Tag as string;
+                    string targetName = other.Tag as string;
+                    int srcCatIdx = string.IsNullOrEmpty(movingName) ? -1 : _store.Categories.IndexOf(movingName);
+                    int dstCatIdx = string.IsNullOrEmpty(targetName) ? -1 : _store.Categories.IndexOf(targetName);
+                    if (srcCatIdx >= 0 && dstCatIdx >= 0 && srcCatIdx != dstCatIdx)
                     {
-                        string moving = _store.Categories[srcCatIdx];
                         _store.Categories.RemoveAt(srcCatIdx);
-                        _store.Categories.Insert(dstCatIdx, moving);
+                        if (srcCatIdx < dstCatIdx) dstCatIdx--;
+                        if (i > draggedUiIdx) dstCatIdx++;
+                        if (dstCatIdx < 0) dstCatIdx = 0;
+                        if (dstCatIdx > _store.Categories.Count) dstCatIdx = _store.Categories.Count;
+                        _store.Categories.Insert(dstCatIdx, movingName);
                         _catOrderChanged = true;
                     }
 
@@ -1089,10 +1355,11 @@ namespace DesktopStickyNotes
 
         private void OnAddCategoryClick(object sender, RoutedEventArgs e)
         {
+            bool isNotesSec = (_currentSection == BoardSection.Notes);
             Window dlg = new SafeDialogWindow
             {
-                Title = "新建分类",
-                Width = 340,
+                Title = isNotesSec ? "新建笔记分类" : "新建待办分类",
+                Width = 310,
                 SizeToContent = SizeToContent.Height,
                 WindowStartupLocation = WindowStartupLocation.CenterOwner,
                 Owner = this,
@@ -1102,46 +1369,14 @@ namespace DesktopStickyNotes
             StackPanel sp = new StackPanel { Margin = new Thickness(16) };
             sp.Children.Add(new TextBlock
             {
-                Text = "分类名称",
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiStyles.Brush("#374151"),
-                Margin = new Thickness(0, 0, 0, 5)
-            });
-            TextBox tb = new TextBox { Height = 28, FontSize = 13, Margin = new Thickness(0, 0, 0, 12), VerticalContentAlignment = VerticalAlignment.Center };
-            sp.Children.Add(tb);
-
-            sp.Children.Add(new TextBlock
-            {
-                Text = "选择此分类的归属方式：",
+                Text = isNotesSec ? "新分类将添加到「笔记便签」板块：" : "新分类将添加到「待办事项」板块：",
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = UiStyles.Brush("#374151"),
                 Margin = new Thickness(0, 0, 0, 6)
             });
-
-            RadioButton rbTodo = new RadioButton
-            {
-                Content = "待办任务类（进入 待办 → 进行中 → 已完成 流程）",
-                GroupName = "CatMode",
-                IsChecked = true,
-                FontSize = 12,
-                Foreground = UiStyles.Brush("#1F2937"),
-                Margin = new Thickness(2, 0, 0, 6),
-                Cursor = Cursors.Hand
-            };
-            RadioButton rbNote = new RadioButton
-            {
-                Content = "独立笔记类（放在「笔记」页，不进待办流程）",
-                GroupName = "CatMode",
-                IsChecked = false,
-                FontSize = 12,
-                Foreground = UiStyles.Brush("#1F2937"),
-                Margin = new Thickness(2, 0, 0, 14),
-                Cursor = Cursors.Hand
-            };
-            sp.Children.Add(rbTodo);
-            sp.Children.Add(rbNote);
+            TextBox tb = new TextBox { Height = 28, FontSize = 13, Margin = new Thickness(0, 0, 0, 12), VerticalContentAlignment = VerticalAlignment.Center };
+            sp.Children.Add(tb);
 
             Button ok = new Button
             {
@@ -1161,11 +1396,10 @@ namespace DesktopStickyNotes
                 string name = (tb.Text ?? "").Trim();
                 if (!string.IsNullOrEmpty(name))
                 {
-                    bool isNoteOnly = (rbNote.IsChecked == true);
                     _controller.EnsureCategoryExists(name);
-                    _controller.SetCategoryNoteOnly(name, isNoteOnly);
+                    _controller.SetCategoryNoteOnly(name, isNotesSec);
                     _selectedCategory = name;
-                    _currentView = isNoteOnly ? BoardView.Notes : BoardView.Todo;
+                    _currentView = isNotesSec ? BoardView.Notes : BoardView.Todo;
                     RefreshAll();
                 }
             }
@@ -1188,12 +1422,23 @@ namespace DesktopStickyNotes
                 else todoCnt++;
             }
 
-            AddViewTab("笔记 " + notesCnt, BoardView.Notes, t);
-            AddViewTab("待办 " + todoCnt, BoardView.Todo, t);
-            AddViewTab("进行中 " + activeCnt, BoardView.Active, t);
-            AddViewTab("已完成 " + doneCnt, BoardView.Completed, t);
-            AddViewTab("时间轴", BoardView.Timeline, t);
-            AddViewTab("回收站" + (trashCnt > 0 ? " " + trashCnt : ""), BoardView.Trash, t);
+            if (_currentSection == BoardSection.Notes)
+            {
+                if (_currentView != BoardView.Notes && _currentView != BoardView.Trash)
+                    _currentView = BoardView.Notes;
+                AddViewTab("全部笔记 " + notesCnt, BoardView.Notes, t);
+                AddViewTab("回收站" + (trashCnt > 0 ? " " + trashCnt : ""), BoardView.Trash, t);
+            }
+            else
+            {
+                if (_currentView == BoardView.Notes)
+                    _currentView = BoardView.Todo;
+                AddViewTab("待办 " + todoCnt, BoardView.Todo, t);
+                AddViewTab("进行中 " + activeCnt, BoardView.Active, t);
+                AddViewTab("已完成 " + doneCnt, BoardView.Completed, t);
+                AddViewTab("时间轴", BoardView.Timeline, t);
+                AddViewTab("回收站" + (trashCnt > 0 ? " " + trashCnt : ""), BoardView.Trash, t);
+            }
         }
 
         private void AddViewTab(string label, BoardView view, BoardThemePreset t)
@@ -1216,7 +1461,11 @@ namespace DesktopStickyNotes
             b.Click += delegate
             {
                 _currentView = view;
-                if (_selectedCategory != "全部")
+                if (view == BoardView.Trash)
+                {
+                    _selectedCategory = "全部";
+                }
+                else if (_selectedCategory != "全部")
                 {
                     bool selIsNoteOnly = _controller.IsNoteOnlyCategory(_selectedCategory);
                     if (view == BoardView.Notes && !selIsNoteOnly)
@@ -1300,10 +1549,19 @@ namespace DesktopStickyNotes
                 filtered.Add(n);
             }
 
-            // Sort: Pinned first; for Todo/Active keep daily schedule in chronological order (HH:mm ascending)
+            // Sort: Pinned first; for Notes respect manual drag order; for Todo/Active keep daily schedule in chronological order (HH:mm ascending)
             filtered.Sort(delegate(NoteItem a, NoteItem b)
             {
                 if (a.IsPinnedInList != b.IsPinnedInList) return a.IsPinnedInList ? -1 : 1;
+                if (_currentView == BoardView.Notes)
+                {
+                    bool hasA = a.ManualSortOrder > 0;
+                    bool hasB = b.ManualSortOrder > 0;
+                    if (hasA && hasB && a.ManualSortOrder != b.ManualSortOrder)
+                        return a.ManualSortOrder.CompareTo(b.ManualSortOrder);
+                    if (hasA && !hasB) return -1;
+                    if (!hasA && hasB) return 1;
+                }
                 if (_currentView == BoardView.Todo || _currentView == BoardView.Active)
                 {
                     int ma = GetScheduleSortMinutes(a);
@@ -1367,7 +1625,166 @@ namespace DesktopStickyNotes
                 _listPanel.Children.Add(emptyBtn);
             }
 
-            _footerStatus.Text = string.Format("共 {0} 条 · 双击卡片弹出独立富文本便签", filtered.Count);
+            _footerStatus.Text = _currentView == BoardView.Notes
+                ? string.Format("共 {0} 条 · 上下拖拽卡片可调顺序 · 双击弹出独立便签", filtered.Count)
+                : string.Format("共 {0} 条 · 双击卡片弹出独立富文本便签", filtered.Count);
+        }
+
+        private static bool IsInsideInteractiveChild(DependencyObject source, DependencyObject stopAt)
+        {
+            DependencyObject cur = source;
+            while (cur != null && cur != stopAt)
+            {
+                if (cur is ButtonBase || cur is TextBox) return true;
+                cur = VisualTreeHelper.GetParent(cur);
+            }
+            return false;
+        }
+
+        private void OnWindowPreviewMouseMoveForCardDrag(object sender, MouseEventArgs e)
+        {
+            if (_cardDragNote == null || _cardDragBorder == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                EndCardDrag();
+                return;
+            }
+
+            Point cur = e.GetPosition(_listPanel);
+            double dy = cur.Y - _cardDragStart.Y;
+            double dx = cur.X - _cardDragStart.X;
+
+            if (!_isDraggingCard)
+            {
+                if (Math.Abs(dy) < 6 && Math.Abs(dx) < 6) return;
+                _isDraggingCard = true;
+                _suppressNextCardDblClick = true;
+                Panel.SetZIndex(_cardDragBorder, 99);
+                _cardDragBorder.Opacity = 0.90;
+                _cardDragBorder.RenderTransform = new TranslateTransform(0, 0);
+            }
+
+            TranslateTransform tt = _cardDragBorder.RenderTransform as TranslateTransform;
+            if (tt == null)
+            {
+                tt = new TranslateTransform(0, 0);
+                _cardDragBorder.RenderTransform = tt;
+            }
+            tt.Y = dy;
+            tt.X = Math.Max(-8, Math.Min(8, dx * 0.25));
+
+            int curIdx = _listPanel.Children.IndexOf(_cardDragBorder);
+            if (curIdx < 0) return;
+
+            for (int i = 0; i < _listPanel.Children.Count; i++)
+            {
+                if (i == curIdx) continue;
+                Border other = _listPanel.Children[i] as Border;
+                if (other == null) continue;
+                NoteItem otherNote = other.Tag as NoteItem;
+                if (otherNote == null) continue;
+                if (otherNote.IsPinnedInList != _cardDragNote.IsPinnedInList) continue;
+
+                Point otherPos = other.TranslatePoint(new Point(0, 0), _listPanel);
+                double midY = otherPos.Y + other.ActualHeight * 0.5;
+                bool shouldSwap = (i < curIdx && cur.Y < midY) || (i > curIdx && cur.Y > midY);
+                if (!shouldSwap) continue;
+
+                // Record old Y positions of all cards before reordering
+                Dictionary<Border, double> oldTops = new Dictionary<Border, double>();
+                for (int k = 0; k < _listPanel.Children.Count; k++)
+                {
+                    Border b = _listPanel.Children[k] as Border;
+                    if (b != null) oldTops[b] = b.TranslatePoint(new Point(0, 0), _listPanel).Y;
+                }
+                double draggedOldTop = oldTops[_cardDragBorder];
+
+                _listPanel.Children.RemoveAt(curIdx);
+                _listPanel.Children.Insert(i, _cardDragBorder);
+                _listPanel.UpdateLayout();
+
+                // Assign sequential ManualSortOrder based on new visual order
+                int order = 1;
+                for (int k = 0; k < _listPanel.Children.Count; k++)
+                {
+                    Border b = _listPanel.Children[k] as Border;
+                    if (b != null && b.Tag is NoteItem)
+                    {
+                        ((NoteItem)b.Tag).ManualSortOrder = order++;
+                    }
+                }
+                _cardOrderChanged = true;
+
+                double draggedNewTop = _cardDragBorder.TranslatePoint(new Point(0, 0), _listPanel).Y;
+                _cardDragStart.Y += (draggedNewTop - draggedOldTop);
+                tt.Y = cur.Y - _cardDragStart.Y;
+
+                // Smooth 130ms ease-out slide animation on displaced neighbor cards
+                foreach (KeyValuePair<Border, double> kv in oldTops)
+                {
+                    if (kv.Key == _cardDragBorder) continue;
+                    double newTop = kv.Key.TranslatePoint(new Point(0, 0), _listPanel).Y;
+                    double shift = kv.Value - newTop;
+                    if (Math.Abs(shift) > 1.0)
+                    {
+                        TranslateTransform nt = new TranslateTransform(0, shift);
+                        kv.Key.RenderTransform = nt;
+                        DoubleAnimation anim = new DoubleAnimation(shift, 0, TimeSpan.FromMilliseconds(130))
+                        {
+                            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                        };
+                        nt.BeginAnimation(TranslateTransform.YProperty, anim);
+                    }
+                }
+                break;
+            }
+        }
+
+        private void EndCardDrag()
+        {
+            if (_cardDragBorder != null)
+            {
+                Panel.SetZIndex(_cardDragBorder, 0);
+                _cardDragBorder.Opacity = 1.0;
+                TranslateTransform tt = _cardDragBorder.RenderTransform as TranslateTransform;
+                if (tt != null && (Math.Abs(tt.X) > 0.5 || Math.Abs(tt.Y) > 0.5))
+                {
+                    DoubleAnimation ax = new DoubleAnimation(tt.X, 0, TimeSpan.FromMilliseconds(120))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                    };
+                    DoubleAnimation ay = new DoubleAnimation(tt.Y, 0, TimeSpan.FromMilliseconds(120))
+                    {
+                        EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                    };
+                    tt.BeginAnimation(TranslateTransform.XProperty, ax);
+                    tt.BeginAnimation(TranslateTransform.YProperty, ay);
+                }
+                else
+                {
+                    _cardDragBorder.RenderTransform = null;
+                }
+            }
+
+            bool needSave = _cardOrderChanged;
+            bool hadSuppress = _suppressNextCardDblClick;
+            _cardDragNote = null;
+            _cardDragBorder = null;
+            _isDraggingCard = false;
+            _cardOrderChanged = false;
+
+            if (hadSuppress)
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(delegate
+                {
+                    _suppressNextCardDblClick = false;
+                }));
+            }
+
+            if (needSave)
+            {
+                _controller.SaveStore();
+            }
         }
 
         private Border CreateNoteCard(NoteItem n, BoardThemePreset t)
@@ -1379,6 +1796,7 @@ namespace DesktopStickyNotes
 
             Border card = new Border
             {
+                Tag = n,
                 Background = normalCardBg,
                 BorderBrush = UiStyles.BrushWithAlpha(t.BorderHex, Math.Min(1.0, cardAlpha + 0.15)),
                 BorderThickness = new Thickness(1),
@@ -1390,8 +1808,22 @@ namespace DesktopStickyNotes
 
             card.MouseEnter += delegate { card.Background = hoverCardBg; };
             card.MouseLeave += delegate { card.Background = normalCardBg; };
+            if (_currentView == BoardView.Notes && !n.IsDeleted)
+            {
+                card.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (e.ClickCount != 1) return;
+                    if (IsInsideInteractiveChild(e.OriginalSource as DependencyObject, card)) return;
+                    _cardDragStart = e.GetPosition(_listPanel);
+                    _cardDragNote = n;
+                    _cardDragBorder = card;
+                    _isDraggingCard = false;
+                    _cardOrderChanged = false;
+                };
+            }
             card.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
+                if (_suppressNextCardDblClick) return;
                 if (e.ClickCount == 2 && !n.IsDeleted)
                 {
                     _controller.OpenStandaloneNote(n.Id);
@@ -1592,6 +2024,31 @@ namespace DesktopStickyNotes
                 Foreground = GetSecondaryTextBrush(t),
                 Margin = new Thickness(0, 0, 8, 0)
             });
+
+            int secCnt = n.GetEffectiveSectionCount();
+            int totalPages = n.GetTotalPageCountAcrossSections();
+            if (secCnt > 1)
+            {
+                meta.Children.Add(new TextBlock
+                {
+                    Text = "📚 " + secCnt + "分类 · 共" + totalPages + "页",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = UiStyles.Brush(t.AccentHex),
+                    Margin = new Thickness(0, 0, 8, 0)
+                });
+            }
+            else if (totalPages > 1)
+            {
+                meta.Children.Add(new TextBlock
+                {
+                    Text = "📄 共" + totalPages + "页",
+                    FontSize = 10.5,
+                    FontWeight = FontWeights.Medium,
+                    Foreground = UiStyles.Brush(t.AccentHex),
+                    Margin = new Thickness(0, 0, 8, 0)
+                });
+            }
 
             if (n.IsLocked)
             {
@@ -1891,7 +2348,7 @@ namespace DesktopStickyNotes
 
             string cat;
             bool isNoteOnly;
-            if (_currentView == BoardView.Notes)
+            if (_currentSection == BoardSection.Notes)
             {
                 if (_selectedCategory != "全部" && _controller.IsNoteOnlyCategory(_selectedCategory))
                     cat = _selectedCategory;
@@ -1900,6 +2357,7 @@ namespace DesktopStickyNotes
                 _controller.EnsureCategoryExists(cat);
                 _controller.SetCategoryNoteOnly(cat, true);
                 isNoteOnly = true;
+                _currentView = BoardView.Notes;
             }
             else
             {

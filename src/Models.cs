@@ -113,6 +113,70 @@ namespace DesktopStickyNotes
     }
 
     [DataContract]
+    public class NoteSectionInfo
+    {
+        [DataMember] public string Id { get; set; }
+        [DataMember] public string Title { get; set; }
+        [DataMember] public int PageCount { get; set; }
+        [DataMember] public int CurrentPageIndex { get; set; }
+        [DataMember] public List<string> PageTitles { get; set; }
+        [DataMember] public List<List<int>> PageTodoStates { get; set; }
+
+        public NoteSectionInfo()
+        {
+            Id = "";
+            Title = "笔记 1";
+            PageCount = 1;
+            CurrentPageIndex = 0;
+            PageTitles = new List<string>();
+            PageTodoStates = new List<List<int>>();
+        }
+
+        public int GetEffectivePageCount()
+        {
+            return PageCount < 1 ? 1 : PageCount;
+        }
+
+        public int GetEffectivePageIndex()
+        {
+            int cnt = GetEffectivePageCount();
+            if (CurrentPageIndex < 0) return 0;
+            if (CurrentPageIndex >= cnt) return cnt - 1;
+            return CurrentPageIndex;
+        }
+
+        public string GetPageCustomTitle(int pageIndex)
+        {
+            if (PageTitles != null && pageIndex >= 0 && pageIndex < PageTitles.Count)
+                return PageTitles[pageIndex] ?? "";
+            return "";
+        }
+
+        public void SetPageCustomTitle(int pageIndex, string title)
+        {
+            if (pageIndex < 0) return;
+            if (PageTitles == null) PageTitles = new List<string>();
+            while (PageTitles.Count <= pageIndex) PageTitles.Add("");
+            PageTitles[pageIndex] = (title ?? "").Trim();
+        }
+
+        public List<int> GetTodoStatesForPage(int pageIndex)
+        {
+            if (PageTodoStates != null && pageIndex >= 0 && pageIndex < PageTodoStates.Count)
+                return PageTodoStates[pageIndex];
+            return null;
+        }
+
+        public void SetTodoStatesForPage(int pageIndex, List<int> states)
+        {
+            if (pageIndex < 0) return;
+            if (PageTodoStates == null) PageTodoStates = new List<List<int>>();
+            while (PageTodoStates.Count <= pageIndex) PageTodoStates.Add(new List<int>());
+            PageTodoStates[pageIndex] = states ?? new List<int>();
+        }
+    }
+
+    [DataContract]
     public class NoteItem
     {
         [DataMember] public string Id { get; set; }
@@ -156,6 +220,13 @@ namespace DesktopStickyNotes
         [DataMember] public string NextDayResetDate { get; set; }
         [DataMember] public string LinkedNoteId { get; set; }
         [DataMember] public bool IsLinkedDoc { get; set; }
+        [DataMember] public int ManualSortOrder { get; set; }
+        [DataMember] public int PageCount { get; set; }
+        [DataMember] public int CurrentPageIndex { get; set; }
+        [DataMember] public List<string> PageTitles { get; set; }
+        [DataMember] public List<List<int>> PageTodoStates { get; set; }
+        [DataMember] public List<NoteSectionInfo> Sections { get; set; }
+        [DataMember] public int CurrentSectionIndex { get; set; }
 
         public NoteItem()
         {
@@ -185,9 +256,92 @@ namespace DesktopStickyNotes
             ReminderSoundId = "chime";
             ReminderCustomSoundPath = null;
             ReminderTriggered = false;
+            ManualSortOrder = 0;
+            PageCount = 1;
+            CurrentPageIndex = 0;
             string now = DateTime.Now.ToString("o");
             CreatedAtIso = now;
             UpdatedAtIso = now;
+        }
+
+        public int GetEffectivePageCount()
+        {
+            return PageCount < 1 ? 1 : PageCount;
+        }
+
+        public int GetEffectivePageIndex()
+        {
+            int cnt = GetEffectivePageCount();
+            if (CurrentPageIndex < 0) return 0;
+            if (CurrentPageIndex >= cnt) return cnt - 1;
+            return CurrentPageIndex;
+        }
+
+        public string GetPageCustomTitle(int pageIndex)
+        {
+            if (PageTitles != null && pageIndex >= 0 && pageIndex < PageTitles.Count)
+                return PageTitles[pageIndex] ?? "";
+            return "";
+        }
+
+        public void SetPageCustomTitle(int pageIndex, string title)
+        {
+            if (pageIndex < 0) return;
+            if (PageTitles == null) PageTitles = new List<string>();
+            while (PageTitles.Count <= pageIndex) PageTitles.Add("");
+            PageTitles[pageIndex] = (title ?? "").Trim();
+        }
+
+        public void EnsureSectionsInitialized()
+        {
+            if (Sections != null && Sections.Count > 0)
+            {
+                for (int i = 0; i < Sections.Count; i++)
+                {
+                    if (Sections[i].PageCount < 1) Sections[i].PageCount = 1;
+                    if (Sections[i].Id == null) Sections[i].Id = "";
+                }
+                if (CurrentSectionIndex < 0) CurrentSectionIndex = 0;
+                if (CurrentSectionIndex >= Sections.Count) CurrentSectionIndex = Sections.Count - 1;
+                return;
+            }
+
+            NoteSectionInfo first = new NoteSectionInfo();
+            first.Id = "";
+            first.Title = IsLinkedDoc
+                ? (string.IsNullOrWhiteSpace(Title) ? "笔记 1" : Title)
+                : (string.IsNullOrWhiteSpace(Category) ? "日常" : Category);
+            first.PageCount = GetEffectivePageCount();
+            first.CurrentPageIndex = GetEffectivePageIndex();
+            first.PageTitles = PageTitles != null ? new List<string>(PageTitles) : new List<string>();
+            first.PageTodoStates = new List<List<int>>();
+            first.SetTodoStatesForPage(0, ParagraphTodoStates != null ? new List<int>(ParagraphTodoStates) : new List<int>());
+            if (PageTodoStates != null)
+            {
+                for (int i = 0; i < PageTodoStates.Count; i++)
+                {
+                    first.SetTodoStatesForPage(i + 1, PageTodoStates[i] != null ? new List<int>(PageTodoStates[i]) : new List<int>());
+                }
+            }
+            Sections = new List<NoteSectionInfo> { first };
+            CurrentSectionIndex = 0;
+        }
+
+        public int GetEffectiveSectionCount()
+        {
+            return (Sections != null && Sections.Count > 0) ? Sections.Count : 1;
+        }
+
+        public int GetTotalPageCountAcrossSections()
+        {
+            if (Sections != null && Sections.Count > 0)
+            {
+                int sum = 0;
+                for (int i = 0; i < Sections.Count; i++)
+                    sum += Sections[i].GetEffectivePageCount();
+                return Math.Max(1, sum);
+            }
+            return GetEffectivePageCount();
         }
 
         public bool IsTodoItem()
@@ -339,6 +493,8 @@ namespace DesktopStickyNotes
     public class BackupNoteContent
     {
         [DataMember] public string NoteId { get; set; }
+        [DataMember] public string SectionId { get; set; }
+        [DataMember] public int PageIndex { get; set; }
         [DataMember] public string XamlPackageBase64 { get; set; }
     }
 }
