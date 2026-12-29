@@ -376,38 +376,38 @@ namespace DesktopStickyNotes
                 TextTrimming = TextTrimming.CharacterEllipsis
             };
 
-            // Hover-only "×" quick close/delete button (just like 00:08 - 00:11 in the video!)
+            // Hover-only quick action button: tuck if open, or mark completed if tucked in-progress task
             Border closeBtn = new Border
             {
-                Width = 14,
-                Height = 14,
-                CornerRadius = new CornerRadius(7),
+                Width = 15,
+                Height = 15,
+                CornerRadius = new CornerRadius(7.5),
                 Background = Brushes.Transparent,
                 Margin = new Thickness(5, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed,
-                ToolTip = isOpen ? "收起该便签窗口" : "移入回收站（可撤销）"
+                ToolTip = isOpen ? "收起该便签窗口" : "标记完成（直接移入已完成）"
             };
             TextBlock closeTxt = new TextBlock
             {
-                Text = "×",
-                FontSize = 10.5,
+                Text = isOpen ? "×" : "✓",
+                FontSize = isOpen ? 10.5 : 9.5,
                 FontWeight = FontWeights.Bold,
-                Foreground = UiStyles.Brush("#6B7280"),
+                Foreground = isOpen ? UiStyles.Brush("#6B7280") : UiStyles.Brush("#059669"),
                 HorizontalAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, -1, 0, 0)
+                Margin = new Thickness(0, isOpen ? -1 : 0, 0, 0)
             };
             closeBtn.Child = closeTxt;
             closeBtn.MouseEnter += delegate
             {
-                closeBtn.Background = UiStyles.Brush("#FEE2E2");
-                closeTxt.Foreground = UiStyles.Brush("#DC2626");
+                closeBtn.Background = isOpen ? UiStyles.Brush("#FEE2E2") : UiStyles.Brush("#D1FAE5");
+                closeTxt.Foreground = isOpen ? UiStyles.Brush("#DC2626") : UiStyles.Brush("#047857");
             };
             closeBtn.MouseLeave += delegate
             {
                 closeBtn.Background = Brushes.Transparent;
-                closeTxt.Foreground = UiStyles.Brush("#6B7280");
+                closeTxt.Foreground = isOpen ? UiStyles.Brush("#6B7280") : UiStyles.Brush("#059669");
             };
             closeBtn.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
             {
@@ -422,7 +422,7 @@ namespace DesktopStickyNotes
                 }
                 else
                 {
-                    _controller.SoftDeleteNote(note.Id);
+                    _controller.AdvanceNoteStage(note.Id);
                 }
                 RebuildUI();
             };

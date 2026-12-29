@@ -12,6 +12,7 @@ namespace DesktopStickyNotes
     {
         public string DataDir { get; private set; }
         public string ContentDir { get; private set; }
+        public string AttachmentsDir { get; private set; }
         public string StoreFilePath { get; private set; }
 
         public StorageService()
@@ -19,6 +20,7 @@ namespace DesktopStickyNotes
             string baseDir = AppDomain.CurrentDomain.BaseDirectory;
             DataDir = Path.Combine(baseDir, "data");
             ContentDir = Path.Combine(DataDir, "content");
+            AttachmentsDir = Path.Combine(DataDir, "attachments");
             StoreFilePath = Path.Combine(DataDir, "notes.json");
             EnsureDirectories();
         }
@@ -27,6 +29,7 @@ namespace DesktopStickyNotes
         {
             if (!Directory.Exists(DataDir)) Directory.CreateDirectory(DataDir);
             if (!Directory.Exists(ContentDir)) Directory.CreateDirectory(ContentDir);
+            if (!Directory.Exists(AttachmentsDir)) Directory.CreateDirectory(AttachmentsDir);
         }
 
         public AppDataStore LoadStore()
@@ -297,6 +300,41 @@ namespace DesktopStickyNotes
             catch { }
         }
 
+        public string SaveAttachmentFile(string noteId, string sourceFilePath, out string originalName, out long fileSize)
+        {
+            EnsureDirectories();
+            FileInfo fi = new FileInfo(sourceFilePath);
+            originalName = fi.Name;
+            fileSize = fi.Length;
+
+            string noteAttDir = Path.Combine(AttachmentsDir, noteId);
+            if (!Directory.Exists(noteAttDir)) Directory.CreateDirectory(noteAttDir);
+
+            string safeName = originalName.Replace("|", "_");
+            string storedName = Guid.NewGuid().ToString("N").Substring(0, 8) + "_" + safeName;
+            string destPath = Path.Combine(noteAttDir, storedName);
+            File.Copy(sourceFilePath, destPath, true);
+            return Path.Combine("attachments", Path.Combine(noteId, storedName));
+        }
+
+        public string ResolveAttachmentPath(string relPath)
+        {
+            if (string.IsNullOrEmpty(relPath)) return "";
+            if (Path.IsPathRooted(relPath)) return relPath;
+            return Path.Combine(DataDir, relPath);
+        }
+
+        public void DeleteAttachmentFile(string relPath)
+        {
+            try
+            {
+                string full = ResolveAttachmentPath(relPath);
+                if (!string.IsNullOrEmpty(full) && File.Exists(full))
+                    File.Delete(full);
+            }
+            catch { }
+        }
+
         public void DeleteNoteContent(string noteId)
         {
             string path = GetContentPath(noteId, 0);
@@ -315,6 +353,11 @@ namespace DesktopStickyNotes
                     {
                         try { File.Delete(secFiles[i]); } catch { }
                     }
+                }
+                string noteAttDir = Path.Combine(AttachmentsDir, noteId);
+                if (Directory.Exists(noteAttDir))
+                {
+                    try { Directory.Delete(noteAttDir, true); } catch { }
                 }
             }
             catch { }

@@ -121,6 +121,8 @@ namespace DesktopStickyNotes
         [DataMember] public int CurrentPageIndex { get; set; }
         [DataMember] public List<string> PageTitles { get; set; }
         [DataMember] public List<List<int>> PageTodoStates { get; set; }
+        [DataMember] public List<List<string>> PageAttachments { get; set; }
+        [DataMember] public List<List<string>> PageHeadings { get; set; }
 
         public NoteSectionInfo()
         {
@@ -130,6 +132,8 @@ namespace DesktopStickyNotes
             CurrentPageIndex = 0;
             PageTitles = new List<string>();
             PageTodoStates = new List<List<int>>();
+            PageAttachments = new List<List<string>>();
+            PageHeadings = new List<List<string>>();
         }
 
         public int GetEffectivePageCount()
@@ -173,6 +177,36 @@ namespace DesktopStickyNotes
             if (PageTodoStates == null) PageTodoStates = new List<List<int>>();
             while (PageTodoStates.Count <= pageIndex) PageTodoStates.Add(new List<int>());
             PageTodoStates[pageIndex] = states ?? new List<int>();
+        }
+
+        public List<string> GetAttachmentsForPage(int pageIndex)
+        {
+            if (PageAttachments != null && pageIndex >= 0 && pageIndex < PageAttachments.Count)
+                return PageAttachments[pageIndex];
+            return null;
+        }
+
+        public void SetAttachmentsForPage(int pageIndex, List<string> attachments)
+        {
+            if (pageIndex < 0) return;
+            if (PageAttachments == null) PageAttachments = new List<List<string>>();
+            while (PageAttachments.Count <= pageIndex) PageAttachments.Add(new List<string>());
+            PageAttachments[pageIndex] = attachments ?? new List<string>();
+        }
+
+        public List<string> GetHeadingsForPage(int pageIndex)
+        {
+            if (PageHeadings != null && pageIndex >= 0 && pageIndex < PageHeadings.Count)
+                return PageHeadings[pageIndex];
+            return null;
+        }
+
+        public void SetHeadingsForPage(int pageIndex, List<string> headings)
+        {
+            if (pageIndex < 0) return;
+            if (PageHeadings == null) PageHeadings = new List<List<string>>();
+            while (PageHeadings.Count <= pageIndex) PageHeadings.Add(new List<string>());
+            PageHeadings[pageIndex] = headings ?? new List<string>();
         }
     }
 

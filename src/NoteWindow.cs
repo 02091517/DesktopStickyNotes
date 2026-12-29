@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -30,6 +31,23 @@ namespace DesktopStickyNotes
             public byte[] XamlBytes;
             public string CustomTitle;
             public List<int> TodoStates;
+            public List<string> Attachments;
+            public List<string> Headings;
+        }
+
+        private class HeadingToggleState
+        {
+            public int Level;
+            public bool IsCollapsed;
+            public Paragraph HostParagraph;
+            public RichTextBox HostEditor;
+            public Button ToggleButton;
+            public List<Block> HiddenBlocks;
+
+            public HeadingToggleState()
+            {
+                HiddenBlocks = new List<Block>();
+            }
         }
 
         private Border _outerBorder;
@@ -48,6 +66,7 @@ namespace DesktopStickyNotes
         private readonly List<Border> _pageCards = new List<Border>();
         private readonly List<Button> _pageNavPills = new List<Button>();
         private readonly List<TextBlock> _pageHeaderTitles = new List<TextBlock>();
+        private readonly HashSet<object> _wiredUiElements = new HashSet<object>();
         private TextBlock _reminderBadge;
         private TextBlock _lockBadge;
         private Button _pinButton;
@@ -57,6 +76,8 @@ namespace DesktopStickyNotes
         private Popup _colorTextPopup;
         private Popup _highlightPopup;
         private Popup _typographyPopup;
+        private Popup _listSymbolPopup;
+        private Popup _headingPopup;
 
         private DispatcherTimer _saveTimer;
         private bool _isLoading;
@@ -64,6 +85,10 @@ namespace DesktopStickyNotes
         private bool _suppressScrollSpy;
         private int _currentSectionIndex;
         private int _currentPageIndex;
+        private Image _resizingImage;
+        private Point _imgResizeStartPt;
+        private double _imgResizeStartW;
+        private double _imgResizeAspect;
         private HwndSource _hwndSource;
 
         private NoteSectionInfo ActiveSection
@@ -152,12 +177,17 @@ namespace DesktopStickyNotes
             SizeChanged += OnGeometryChanged;
             Deactivated += delegate
             {
+                EndImageResize();
                 if (_settingsPopup != null) _settingsPopup.IsOpen = false;
                 if (_colorTextPopup != null) _colorTextPopup.IsOpen = false;
                 if (_highlightPopup != null) _highlightPopup.IsOpen = false;
                 if (_typographyPopup != null) _typographyPopup.IsOpen = false;
+                if (_listSymbolPopup != null) _listSymbolPopup.IsOpen = false;
+                if (_headingPopup != null) _headingPopup.IsOpen = false;
                 if (Mouse.Captured != null) Mouse.Capture(null);
             };
+            PreviewMouseMove += OnWindowPreviewMouseMoveForImageResize;
+            PreviewMouseLeftButtonUp += delegate { EndImageResize(); };
             Closing += OnWindowClosing;
             PreviewKeyDown += OnWindowPreviewKeyDown;
         }
@@ -422,13 +452,22 @@ namespace DesktopStickyNotes
             Button typoBtn = CreateToolbarButton("Aa 排版", "调节字体大小、行间距、字间距（选中文字可局部调节）", OnOpenTypographyPopup);
             _formatToolbarPanel.Children.Add(typoBtn);
 
+            Button listBtn = CreateToolbarButton("1. 序号", "插入 1–10 独立序号与项目小符号", OnOpenListSymbolPopup);
+            _formatToolbarPanel.Children.Add(listBtn);
+
+            Button headingBtn = CreateToolbarButton("H 标题", "设置可折叠大纲标题（标题1 / 标题2 / 标题3 / 正文）", OnOpenHeadingPopup);
+            _formatToolbarPanel.Children.Add(headingBtn);
+
             Button todoBtn = CreateToolbarButton("☑ 待办", "插入待办勾选框", OnInsertCheckbox);
             _formatToolbarPanel.Children.Add(todoBtn);
 
-            Button imgBtn = CreateToolbarButton("🖼 贴图", "插入图片（也可直接 Ctrl+V 粘贴截图）", OnInsertImage);
+            Button imgBtn = CreateToolbarButton("🖼 贴图", "插入图片（也可直接 Ctrl+V 粘贴截图或拖入图片）", OnInsertImage);
             _formatToolbarPanel.Children.Add(imgBtn);
 
-            Button delBtn = CreateToolbarButton("🗑", "删除便签（移入回收站，可撤销）", OnDeleteNote);
+            Button attBtn = CreateToolbarButton("📎 附件", "插入本地文档/文件附件（也可直接拖入任意文档）", OnInsertAttachment);
+            _formatToolbarPanel.Children.Add(attBtn);
+
+            Button delBtn = CreateToolbarButton("🗑", "删除选中图片/文字（未选中时删除整篇便签）", OnDeleteNote);
             delBtn.Margin = new Thickness(2, 0, 0, 0);
             _formatToolbarPanel.Children.Add(delBtn);
 
@@ -444,7 +483,7 @@ namespace DesktopStickyNotes
             {
                 if (!IsActive || !IsKeyboardFocusWithin)
                 {
-                    if (!_settingsPopup.IsOpen && !_colorTextPopup.IsOpen && !_highlightPopup.IsOpen && !_typographyPopup.IsOpen)
+                    if (!_settingsPopup.IsOpen && !_colorTextPopup.IsOpen && !_highlightPopup.IsOpen && !_typographyPopup.IsOpen && !_listSymbolPopup.IsOpen && !_headingPopup.IsOpen)
                     {
                         AnimateToolbarOpacity(0.2);
                     }
@@ -455,7 +494,7 @@ namespace DesktopStickyNotes
             rootWrapper.Children.Add(_outerBorder);
             AddResizeThumbs(rootWrapper);
 
-            BuildPopups(textColorBtn, highlightBtn, typoBtn);
+            BuildPopups(textColorBtn, highlightBtn, typoBtn, listBtn, headingBtn);
             Content = rootWrapper;
         }
 
@@ -525,8 +564,131 @@ namespace DesktopStickyNotes
             container.Children.Add(t);
         }
 
-        private void BuildPopups(Button textColorBtn, Button highlightBtn, Button typoBtn)
+        private void BuildPopups(Button textColorBtn, Button highlightBtn, Button typoBtn, Button listBtn, Button headingBtn)
         {
+            // Collapsible Outline Heading popup (H1 / H2 / H3 / Body + Collapse/Expand All)
+            _headingPopup = new Popup
+            {
+                PlacementTarget = headingBtn,
+                Placement = PlacementMode.Top,
+                StaysOpen = false,
+                AllowsTransparency = true
+            };
+            Border headBorder = CreatePopupContainer();
+            headBorder.Width = 225;
+            StackPanel headStack = new StackPanel();
+            headStack.Children.Add(new TextBlock
+            {
+                Text = "大纲标题（点击行首 ▾ / ▸ 折叠内容）",
+                FontSize = 11,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiStyles.Brush("#374151"),
+                Margin = new Thickness(0, 0, 0, 6)
+            });
+
+            Button h1Btn = CreateSmallActionBtn("H1  标题 1（大标题 · 可折叠）", delegate { ApplyHeadingLevel(1); _headingPopup.IsOpen = false; });
+            h1Btn.FontSize = 13.5;
+            h1Btn.FontWeight = FontWeights.Bold;
+            h1Btn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            h1Btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            h1Btn.Margin = new Thickness(0, 0, 0, 4);
+            headStack.Children.Add(h1Btn);
+
+            Button h2Btn = CreateSmallActionBtn("H2  标题 2（中标题 · 可折叠）", delegate { ApplyHeadingLevel(2); _headingPopup.IsOpen = false; });
+            h2Btn.FontSize = 12.5;
+            h2Btn.FontWeight = FontWeights.Bold;
+            h2Btn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            h2Btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            h2Btn.Margin = new Thickness(0, 0, 0, 4);
+            headStack.Children.Add(h2Btn);
+
+            Button h3Btn = CreateSmallActionBtn("H3  标题 3（小标题 · 可折叠）", delegate { ApplyHeadingLevel(3); _headingPopup.IsOpen = false; });
+            h3Btn.FontSize = 11.5;
+            h3Btn.FontWeight = FontWeights.SemiBold;
+            h3Btn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            h3Btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            h3Btn.Margin = new Thickness(0, 0, 0, 6);
+            headStack.Children.Add(h3Btn);
+
+            Button bodyBtn = CreateSmallActionBtn("¶   还原为普通正文", delegate { ApplyHeadingLevel(0); _headingPopup.IsOpen = false; });
+            bodyBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            bodyBtn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            bodyBtn.Margin = new Thickness(0, 0, 0, 6);
+            headStack.Children.Add(bodyBtn);
+
+            Grid foldRow = new Grid();
+            foldRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            foldRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Button foldAllBtn = CreateSmallActionBtn("▸ 全部折叠", delegate { SetAllHeadingsCollapsed(true); _headingPopup.IsOpen = false; });
+            foldAllBtn.Margin = new Thickness(0, 0, 3, 0);
+            Grid.SetColumn(foldAllBtn, 0);
+            foldRow.Children.Add(foldAllBtn);
+
+            Button unfoldAllBtn = CreateSmallActionBtn("▾ 全部展开", delegate { SetAllHeadingsCollapsed(false); _headingPopup.IsOpen = false; });
+            unfoldAllBtn.Margin = new Thickness(3, 0, 0, 0);
+            Grid.SetColumn(unfoldAllBtn, 1);
+            foldRow.Children.Add(unfoldAllBtn);
+            headStack.Children.Add(foldRow);
+
+            headBorder.Child = headStack;
+            _headingPopup.Child = headBorder;
+
+            // Numbering & Bullet Symbols popup (Individual 1-10 buttons per style!)
+            _listSymbolPopup = new Popup
+            {
+                PlacementTarget = listBtn,
+                Placement = PlacementMode.Top,
+                StaysOpen = false,
+                AllowsTransparency = true
+            };
+            Border listBorder = CreatePopupContainer();
+            listBorder.Width = 310;
+            StackPanel listStack = new StackPanel();
+
+            AddNumberRowToPopup(listStack, "汉字序号（点单个插入，多选自动连编）", "cn");
+            AddNumberRowToPopup(listStack, "括号汉字", "cn_paren");
+            AddNumberRowToPopup(listStack, "数字序号", "num_dot");
+            AddNumberRowToPopup(listStack, "括号数字", "num_paren");
+            AddNumberRowToPopup(listStack, "圆圈序号", "circle");
+
+            listStack.Children.Add(new TextBlock
+            {
+                Text = "项目小符号",
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiStyles.Brush("#4B5563"),
+                Margin = new Thickness(0, 2, 0, 4)
+            });
+
+            WrapPanel symWrap = new WrapPanel { Margin = new Thickness(0, 0, 0, 6) };
+            string[] bullets = { "•", "▪", "▸", "★", "◆", "✓", "→", "⚡" };
+            for (int i = 0; i < bullets.Length; i++)
+            {
+                string sym = bullets[i];
+                Button sb = CreateSmallActionBtn(sym, delegate
+                {
+                    ApplyListStyle("bullet", sym, 1);
+                    _listSymbolPopup.IsOpen = false;
+                });
+                sb.MinWidth = 26;
+                sb.Padding = new Thickness(5, 2, 5, 2);
+                sb.Margin = new Thickness(0, 0, 4, 3);
+                symWrap.Children.Add(sb);
+            }
+            listStack.Children.Add(symWrap);
+
+            Button clearListBtn = CreateSmallActionBtn("✕ 清除当前/选中行首序号与符号", delegate
+            {
+                ApplyListStyle("clear", null, 1);
+                _listSymbolPopup.IsOpen = false;
+            });
+            clearListBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            clearListBtn.Margin = new Thickness(0);
+            listStack.Children.Add(clearListBtn);
+
+            listBorder.Child = listStack;
+            _listSymbolPopup.Child = listBorder;
+
             // Typography popup (Font Size, Line Spacing, Letter Spacing)
             _typographyPopup = new Popup
             {
@@ -797,6 +959,7 @@ namespace DesktopStickyNotes
             {
                 Content = content,
                 ToolTip = tooltip,
+                Focusable = false,
                 Height = 24,
                 MinWidth = 24,
                 Padding = new Thickness(6, 0, 6, 0),
@@ -1363,6 +1526,12 @@ namespace DesktopStickyNotes
                     EnsureCaretVisibleInScrollViewer(ed);
                 }
             };
+            ed.AllowDrop = true;
+            ed.PreviewDragOver += OnEditorPreviewDragOver;
+            ed.PreviewDrop += delegate(object s, DragEventArgs e)
+            {
+                OnEditorPreviewDrop(ed, capturedIdx, e);
+            };
             DataObject.AddPastingHandler(ed, OnEditorPasting);
             DataObject.AddCopyingHandler(ed, OnEditorCopying);
             return ed;
@@ -1380,6 +1549,7 @@ namespace DesktopStickyNotes
             _pageEditors.Clear();
             _pageCards.Clear();
             _pageHeaderTitles.Clear();
+            _wiredUiElements.Clear();
 
             for (int pIdx = 0; pIdx < total; pIdx++)
             {
@@ -1399,101 +1569,88 @@ namespace DesktopStickyNotes
                     }
                 }
                 RestoreSavedCheckBoxesForEditor(ed, pIdx);
+                RestoreSavedAttachmentsForEditor(ed, pIdx);
                 RewireCheckBoxesAndImagesForEditor(ed);
                 ApplyLineSpacingToEditor(ed);
+                RestoreSavedHeadingsForEditor(ed, pIdx);
 
                 _pageEditors.Add(ed);
 
-                if (total == 1)
+                ed.Padding = new Thickness(12, 8, 12, 12);
+                ed.MinHeight = (total == 1) ? 180 : 165;
+
+                Border card = new Border
                 {
-                    ed.Padding = new Thickness(14, 10, 12, 10);
-                    Border card = new Border
-                    {
-                        Background = Brushes.Transparent,
-                        BorderThickness = new Thickness(0),
-                        Margin = new Thickness(0),
-                        Child = ed
-                    };
-                    _pageCards.Add(card);
-                    _pagesStack.Children.Add(card);
-                }
-                else
+                    CornerRadius = new CornerRadius(10),
+                    BorderThickness = new Thickness(1),
+                    Margin = new Thickness(10, pIdx == 0 ? 8 : 4, 10, 8)
+                };
+
+                StackPanel cardStack = new StackPanel { Orientation = Orientation.Vertical };
+
+                // Word-style Sheet Header Divider Bar (always shown so 1-page <-> 2-page transitions never look like pages vanished)
+                Border sheetHeader = new Border
                 {
-                    ed.Padding = new Thickness(12, 8, 12, 12);
-                    ed.MinHeight = 165;
+                    Height = 25,
+                    CornerRadius = new CornerRadius(9, 9, 0, 0),
+                    Background = UiStyles.Brush(15, 0, 0, 0),
+                    BorderBrush = UiStyles.Brush(18, 0, 0, 0),
+                    BorderThickness = new Thickness(0, 0, 0, 1),
+                    Padding = new Thickness(9, 0, 5, 0)
+                };
 
-                    Border card = new Border
+                DockPanel hdrDock = new DockPanel { LastChildFill = true };
+
+                if (!Note.IsLocked)
+                {
+                    StackPanel hdrBtns = new StackPanel
                     {
-                        CornerRadius = new CornerRadius(10),
-                        BorderThickness = new Thickness(1),
-                        Margin = new Thickness(10, pIdx == 0 ? 8 : 4, 10, 8)
+                        Orientation = Orientation.Horizontal,
+                        VerticalAlignment = VerticalAlignment.Center
                     };
+                    DockPanel.SetDock(hdrBtns, Dock.Right);
 
-                    StackPanel cardStack = new StackPanel { Orientation = Orientation.Vertical };
-
-                    // Word-style Sheet Header Divider Bar
-                    Border sheetHeader = new Border
-                    {
-                        Height = 25,
-                        CornerRadius = new CornerRadius(9, 9, 0, 0),
-                        Background = UiStyles.Brush(15, 0, 0, 0),
-                        BorderBrush = UiStyles.Brush(18, 0, 0, 0),
-                        BorderThickness = new Thickness(0, 0, 0, 1),
-                        Padding = new Thickness(9, 0, 5, 0)
-                    };
-
-                    DockPanel hdrDock = new DockPanel { LastChildFill = true };
-
-                    if (!Note.IsLocked)
-                    {
-                        StackPanel hdrBtns = new StackPanel
-                        {
-                            Orientation = Orientation.Horizontal,
-                            VerticalAlignment = VerticalAlignment.Center
-                        };
-                        DockPanel.SetDock(hdrBtns, Dock.Right);
-
-                        hdrBtns.Children.Add(CreateSheetHeaderBtn("✎", "修改本页标题", delegate { PromptRenamePageTitle(capturedIdx); }));
-                        if (pIdx > 0)
-                            hdrBtns.Children.Add(CreateSheetHeaderBtn("↑", "与上一页交换位置", delegate { MovePage(capturedIdx, capturedIdx - 1); }));
-                        if (pIdx < total - 1)
-                            hdrBtns.Children.Add(CreateSheetHeaderBtn("↓", "与下一页交换位置", delegate { MovePage(capturedIdx, capturedIdx + 1); }));
-                        hdrBtns.Children.Add(CreateSheetHeaderBtn("＋", "在此页下方插入新页", delegate { InsertPageAfter(capturedIdx); }));
+                    hdrBtns.Children.Add(CreateSheetHeaderBtn("✎", "修改本页标题", delegate { PromptRenamePageTitle(capturedIdx); }));
+                    if (pIdx > 0)
+                        hdrBtns.Children.Add(CreateSheetHeaderBtn("↑", "与上一页交换位置", delegate { MovePage(capturedIdx, capturedIdx - 1); }));
+                    if (pIdx < total - 1)
+                        hdrBtns.Children.Add(CreateSheetHeaderBtn("↓", "与下一页交换位置", delegate { MovePage(capturedIdx, capturedIdx + 1); }));
+                    hdrBtns.Children.Add(CreateSheetHeaderBtn("＋", "在此页下方插入新页", delegate { InsertPageAfter(capturedIdx); }));
+                    if (total > 1)
                         hdrBtns.Children.Add(CreateSheetHeaderBtn("🗑", "删除本页", delegate { DeletePageAt(capturedIdx); }));
 
-                        hdrDock.Children.Add(hdrBtns);
-                    }
-
-                    TextBlock titleTb = new TextBlock
-                    {
-                        Text = GetSheetHeaderText(pIdx),
-                        FontSize = 11,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = UiStyles.Brush(180, 25, 25, 25),
-                        VerticalAlignment = VerticalAlignment.Center,
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                        Cursor = Note.IsLocked ? Cursors.Arrow : Cursors.Hand,
-                        ToolTip = Note.IsLocked ? null : "点击修改本页标题"
-                    };
-                    if (!Note.IsLocked)
-                    {
-                        titleTb.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
-                        {
-                            e.Handled = true;
-                            PromptRenamePageTitle(capturedIdx);
-                        };
-                    }
-                    _pageHeaderTitles.Add(titleTb);
-                    hdrDock.Children.Add(titleTb);
-                    sheetHeader.Child = hdrDock;
-
-                    cardStack.Children.Add(sheetHeader);
-                    cardStack.Children.Add(ed);
-                    card.Child = cardStack;
-
-                    _pageCards.Add(card);
-                    _pagesStack.Children.Add(card);
+                    hdrDock.Children.Add(hdrBtns);
                 }
+
+                TextBlock titleTb = new TextBlock
+                {
+                    Text = GetSheetHeaderText(pIdx),
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = UiStyles.Brush(180, 25, 25, 25),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Cursor = Note.IsLocked ? Cursors.Arrow : Cursors.Hand,
+                    ToolTip = Note.IsLocked ? null : "点击修改本页标题"
+                };
+                if (!Note.IsLocked)
+                {
+                    titleTb.MouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                    {
+                        e.Handled = true;
+                        PromptRenamePageTitle(capturedIdx);
+                    };
+                }
+                _pageHeaderTitles.Add(titleTb);
+                hdrDock.Children.Add(titleTb);
+                sheetHeader.Child = hdrDock;
+
+                cardStack.Children.Add(sheetHeader);
+                cardStack.Children.Add(ed);
+                card.Child = cardStack;
+
+                _pageCards.Add(card);
+                _pagesStack.Children.Add(card);
             }
 
             if (total >= 2 && !Note.IsLocked)
@@ -1526,7 +1683,7 @@ namespace DesktopStickyNotes
         {
             if (_pagesScrollViewer == null || _pageEditors.Count != 1) return;
             double vh = _pagesScrollViewer.ViewportHeight;
-            _pageEditors[0].MinHeight = Math.Max(140, vh > 20 ? vh - 8 : 160);
+            _pageEditors[0].MinHeight = Math.Max(140, vh > 55 ? vh - 46 : 160);
         }
 
         private string GetSheetHeaderText(int pageIndex)
@@ -1679,7 +1836,43 @@ namespace DesktopStickyNotes
             ActiveSection.CurrentPageIndex = _currentPageIndex;
             if (string.IsNullOrEmpty(ActiveSection.Id)) Note.CurrentPageIndex = _currentPageIndex;
             _editor = _pageEditors[pageIndex];
-            if (changed) RefreshActivePageVisuals();
+
+            // Clear stale selections on other pages so formatting always targets the active page
+            if (changed)
+            {
+                for (int i = 0; i < _pageEditors.Count; i++)
+                {
+                    if (i != pageIndex && !_pageEditors[i].Selection.IsEmpty)
+                    {
+                        try { _pageEditors[i].Selection.Select(_pageEditors[i].CaretPosition, _pageEditors[i].CaretPosition); }
+                        catch { }
+                    }
+                }
+                RefreshActivePageVisuals();
+            }
+        }
+
+        private RichTextBox GetTargetEditor()
+        {
+            if (_editor != null && _editor.Selection != null && !_editor.Selection.IsEmpty)
+                return _editor;
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                if (_pageEditors[i].Selection != null && !_pageEditors[i].Selection.IsEmpty)
+                {
+                    SetActivePage(i);
+                    return _pageEditors[i];
+                }
+            }
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                if (_pageEditors[i].IsKeyboardFocusWithin)
+                {
+                    SetActivePage(i);
+                    return _pageEditors[i];
+                }
+            }
+            return _editor;
         }
 
         private void RefreshActivePageVisuals()
@@ -1707,7 +1900,7 @@ namespace DesktopStickyNotes
 
         private void ApplyPageCardsTheme()
         {
-            if (_pageCards.Count <= 1) return;
+            if (_pageCards.Count == 0) return;
             NoteColorPreset preset = NoteColorPreset.GetById(Note.ColorId);
             for (int i = 0; i < _pageCards.Count; i++)
             {
@@ -1766,6 +1959,16 @@ namespace DesktopStickyNotes
         private void OnPagesScrollChanged(object sender, ScrollChangedEventArgs e)
         {
             if (_isLoading || _suppressScrollSpy || _pageCards.Count <= 1) return;
+            // Only update active page on actual vertical scrolling (never on layout/selection/focus changes!)
+            if (Math.Abs(e.VerticalChange) < 1.0) return;
+
+            // Never hijack active editor while user has an active selection or focus inside a page
+            for (int i = 0; i < _pageEditors.Count; i++)
+            {
+                if (_pageEditors[i].Selection != null && !_pageEditors[i].Selection.IsEmpty) return;
+                if (_pageEditors[i].IsKeyboardFocusWithin) return;
+            }
+
             double probeY = _pagesScrollViewer.ViewportHeight * 0.35;
             int bestIdx = _currentPageIndex;
             for (int i = 0; i < _pageCards.Count; i++)
@@ -1834,12 +2037,23 @@ namespace DesktopStickyNotes
             List<PageSnapshot> list = new List<PageSnapshot>();
             for (int i = 0; i < _pageEditors.Count; i++)
             {
-                list.Add(new PageSnapshot
+                FlowDocument doc = _pageEditors[i].Document;
+                List<HeadingToggleState> collapsedBackup = TemporarilyExpandAllHeadings(doc);
+                try
                 {
-                    XamlBytes = SerializeDocumentToBytes(_pageEditors[i].Document),
-                    CustomTitle = sec.GetPageCustomTitle(i),
-                    TodoStates = ExtractParagraphTodoStates(_pageEditors[i].Document)
-                });
+                    list.Add(new PageSnapshot
+                    {
+                        XamlBytes = SerializeDocumentToBytes(doc),
+                        CustomTitle = sec.GetPageCustomTitle(i),
+                        TodoStates = ExtractParagraphTodoStates(doc),
+                        Attachments = ExtractPageAttachments(doc),
+                        Headings = ExtractPageHeadings(doc, collapsedBackup)
+                    });
+                }
+                finally
+                {
+                    RestoreTemporarilyCollapsedHeadings(doc, collapsedBackup);
+                }
             }
             return list;
         }
@@ -1853,12 +2067,16 @@ namespace DesktopStickyNotes
             sec.PageCount = snaps.Count;
             sec.PageTitles = new List<string>();
             sec.PageTodoStates = new List<List<int>>();
+            sec.PageAttachments = new List<List<string>>();
+            sec.PageHeadings = new List<List<string>>();
 
             for (int i = 0; i < snaps.Count; i++)
             {
                 _storage.SaveRawXamlPackage(Note.Id, sec.Id, i, snaps[i].XamlBytes);
                 sec.PageTitles.Add(snaps[i].CustomTitle ?? "");
                 sec.SetTodoStatesForPage(i, snaps[i].TodoStates ?? new List<int>());
+                sec.SetAttachmentsForPage(i, snaps[i].Attachments ?? new List<string>());
+                sec.SetHeadingsForPage(i, snaps[i].Headings ?? new List<string>());
             }
             _storage.TrimExtraPageFiles(Note.Id, sec.Id, snaps.Count);
 
@@ -2083,6 +2301,96 @@ namespace DesktopStickyNotes
             }
         }
 
+        private List<string> ExtractPageAttachments(FlowDocument doc)
+        {
+            List<string> list = new List<string>();
+            if (doc == null) return list;
+            int pIdx = 0;
+            foreach (Block block in doc.Blocks)
+            {
+                Paragraph p = block as Paragraph;
+                if (p == null) continue;
+                foreach (Inline inline in p.Inlines)
+                {
+                    InlineUIContainer uic = inline as InlineUIContainer;
+                    if (uic != null)
+                    {
+                        Border b = uic.Child as Border;
+                        if (b != null && b.Tag is string && ((string)b.Tag).StartsWith("ATTACHMENT|"))
+                        {
+                            list.Add(pIdx + "|" + (string)b.Tag);
+                        }
+                    }
+                }
+                pIdx++;
+            }
+            return list;
+        }
+
+        private static bool ParagraphHasAttachmentTag(Paragraph p, string fullTag)
+        {
+            if (p == null) return false;
+            foreach (Inline inl in p.Inlines)
+            {
+                InlineUIContainer uic = inl as InlineUIContainer;
+                if (uic != null)
+                {
+                    Border b = uic.Child as Border;
+                    if (b != null && string.Equals(b.Tag as string, fullTag, StringComparison.Ordinal))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        private void RestoreSavedAttachmentsForEditor(RichTextBox editor, int pageIndex)
+        {
+            List<string> items = ActiveSection.GetAttachmentsForPage(pageIndex);
+            if (items == null || items.Count == 0 || editor == null) return;
+
+            List<Paragraph> paras = new List<Paragraph>();
+            foreach (Block block in editor.Document.Blocks)
+            {
+                Paragraph p = block as Paragraph;
+                if (p != null) paras.Add(p);
+            }
+
+            for (int i = 0; i < items.Count; i++)
+            {
+                string raw = items[i];
+                if (string.IsNullOrEmpty(raw)) continue;
+                int firstBar = raw.IndexOf('|');
+                if (firstBar <= 0) continue;
+                int targetParaIdx;
+                if (!int.TryParse(raw.Substring(0, firstBar), out targetParaIdx)) continue;
+                string fullTag = raw.Substring(firstBar + 1);
+                if (!fullTag.StartsWith("ATTACHMENT|")) continue;
+
+                string[] parts = fullTag.Split('|');
+                if (parts.Length < 4) continue;
+                string relPath = parts[1];
+                string origName = parts[2];
+                long fileSize = 0;
+                long.TryParse(parts[3], out fileSize);
+
+                while (paras.Count <= targetParaIdx)
+                {
+                    Paragraph np = new Paragraph();
+                    editor.Document.Blocks.Add(np);
+                    paras.Add(np);
+                }
+
+                Paragraph targetP = paras[targetParaIdx];
+                if (!ParagraphHasAttachmentTag(targetP, fullTag))
+                {
+                    Border card = CreateAttachmentCard(relPath, origName, fileSize);
+                    InlineUIContainer uic = new InlineUIContainer(card);
+                    uic.BaselineAlignment = BaselineAlignment.Center;
+                    targetP.Inlines.Add(uic);
+                }
+            }
+        }
+
         private void RewireCheckBoxesAndImages()
         {
             for (int i = 0; i < _pageEditors.Count; i++)
@@ -2116,6 +2424,13 @@ namespace DesktopStickyNotes
                         img.Stretch = Stretch.Uniform;
                         img.MaxWidth = Math.Max(160, Width - 50);
                         img.Margin = new Thickness(0, 4, 0, 4);
+                        AttachImageContextMenu(img, uic);
+                    }
+
+                    Border attCard = uic.Child as Border;
+                    if (attCard != null && attCard.Tag is string && ((string)attCard.Tag).StartsWith("ATTACHMENT|"))
+                    {
+                        RewireAttachmentCard(attCard, uic);
                     }
                 }
             }
@@ -2423,6 +2738,594 @@ namespace DesktopStickyNotes
             return result;
         }
 
+        private void AddNumberRowToPopup(StackPanel parent, string label, string mode)
+        {
+            parent.Children.Add(new TextBlock
+            {
+                Text = label,
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiStyles.Brush("#4B5563"),
+                Margin = new Thickness(0, 1, 0, 3)
+            });
+            WrapPanel wp = new WrapPanel { Margin = new Thickness(0, 0, 0, 5) };
+            for (int k = 1; k <= 10; k++)
+            {
+                int capturedNum = k;
+                string txt = FormatNumberPrefix(mode, k).TrimEnd();
+                Button b = CreateSmallActionBtn(txt, delegate
+                {
+                    ApplyListStyle(mode, null, capturedNum);
+                    _listSymbolPopup.IsOpen = false;
+                });
+                b.FontSize = 11;
+                b.MinWidth = (mode == "cn_paren") ? 32 : 24;
+                b.Padding = new Thickness(4, 2, 4, 2);
+                b.Margin = new Thickness(0, 0, 3, 3);
+                wp.Children.Add(b);
+            }
+            parent.Children.Add(wp);
+        }
+
+        private void OnOpenHeadingPopup(object sender, RoutedEventArgs e)
+        {
+            if (Note.IsLocked) return;
+            GetTargetEditor();
+            _headingPopup.IsOpen = !_headingPopup.IsOpen;
+        }
+
+        private static HeadingToggleState GetHeadingState(Paragraph p)
+        {
+            if (p == null) return null;
+            foreach (Inline inl in p.Inlines)
+            {
+                InlineUIContainer uic = inl as InlineUIContainer;
+                if (uic != null)
+                {
+                    Button btn = uic.Child as Button;
+                    if (btn != null && btn.Tag is HeadingToggleState)
+                        return (HeadingToggleState)btn.Tag;
+                }
+            }
+            return null;
+        }
+
+        private static InlineUIContainer GetHeadingToggleContainer(Paragraph p)
+        {
+            if (p == null) return null;
+            foreach (Inline inl in p.Inlines)
+            {
+                InlineUIContainer uic = inl as InlineUIContainer;
+                if (uic != null)
+                {
+                    Button btn = uic.Child as Button;
+                    if (btn != null && btn.Tag is HeadingToggleState)
+                        return uic;
+                }
+            }
+            return null;
+        }
+
+        private HeadingToggleState AttachHeadingToggleToParagraph(RichTextBox editor, Paragraph p, int level)
+        {
+            if (editor == null || p == null || level < 1 || level > 3) return null;
+            HeadingToggleState existing = GetHeadingState(p);
+            if (existing != null)
+            {
+                existing.Level = level;
+                ApplyHeadingTypography(p, level);
+                return existing;
+            }
+
+            HeadingToggleState state = new HeadingToggleState
+            {
+                Level = level,
+                IsCollapsed = false,
+                HostParagraph = p,
+                HostEditor = editor
+            };
+
+            Button toggleBtn = new Button
+            {
+                Content = "▾",
+                Tag = state,
+                Focusable = false,
+                Width = 18,
+                Height = 18,
+                FontSize = 12,
+                FontWeight = FontWeights.Bold,
+                Margin = new Thickness(0, 0, 4, 0),
+                Padding = new Thickness(0),
+                VerticalAlignment = VerticalAlignment.Center,
+                ToolTip = string.Format("标题 {0}（点击折叠/展开下方内容）", level),
+                Style = UiStyles.CreatePillButtonStyle(
+                    UiStyles.Brush(18, 0, 0, 0),
+                    UiStyles.Brush(38, 0, 0, 0),
+                    UiStyles.Brush("#374151"),
+                    null,
+                    5)
+            };
+            state.ToggleButton = toggleBtn;
+            toggleBtn.Click += delegate
+            {
+                ToggleHeadingCollapse(state);
+            };
+
+            InlineUIContainer uic = new InlineUIContainer(toggleBtn);
+            uic.BaselineAlignment = BaselineAlignment.Center;
+            if (p.Inlines.FirstInline != null)
+                p.Inlines.InsertBefore(p.Inlines.FirstInline, uic);
+            else
+                p.Inlines.Add(uic);
+
+            ApplyHeadingTypography(p, level);
+            return state;
+        }
+
+        private void ApplyHeadingTypography(Paragraph p, int level)
+        {
+            if (p == null) return;
+            double fs = (level == 1) ? 20 : ((level == 2) ? 17 : ((level == 3) ? 15 : (Note.FontSize < 10 ? 14 : Note.FontSize)));
+            FontWeight fw = (level == 1 || level == 2) ? FontWeights.Bold : ((level == 3) ? FontWeights.SemiBold : FontWeights.Normal);
+            double topMargin = (level == 1) ? 8 : ((level == 2) ? 6 : ((level == 3) ? 4 : 0));
+
+            bool prev = _isLoading;
+            _isLoading = true;
+            try
+            {
+                p.Margin = new Thickness(0, topMargin, 0, 4);
+                TextRange pr = new TextRange(p.ContentStart, p.ContentEnd);
+                pr.ApplyPropertyValue(TextElement.FontSizeProperty, fs);
+                pr.ApplyPropertyValue(TextElement.FontWeightProperty, fw);
+            }
+            finally
+            {
+                _isLoading = prev;
+            }
+        }
+
+        private void ToggleHeadingCollapse(HeadingToggleState state)
+        {
+            if (state == null || state.HostParagraph == null || state.HostEditor == null) return;
+            FlowDocument doc = state.HostEditor.Document;
+            if (doc == null) return;
+
+            bool prev = _isLoading;
+            _isLoading = true;
+            try
+            {
+                if (!state.IsCollapsed)
+                {
+                    // Collapse: collect all following blocks until next heading with level <= state.Level
+                    List<Block> toHide = new List<Block>();
+                    Block cur = state.HostParagraph.NextBlock;
+                    while (cur != null)
+                    {
+                        Paragraph cp = cur as Paragraph;
+                        HeadingToggleState hs = GetHeadingState(cp);
+                        if (hs != null && hs.Level <= state.Level) break;
+                        toHide.Add(cur);
+                        cur = cur.NextBlock;
+                    }
+                    state.HiddenBlocks.Clear();
+                    for (int i = 0; i < toHide.Count; i++)
+                    {
+                        doc.Blocks.Remove(toHide[i]);
+                        state.HiddenBlocks.Add(toHide[i]);
+                    }
+                    state.IsCollapsed = true;
+                    if (state.ToggleButton != null)
+                    {
+                        state.ToggleButton.Content = "▸";
+                        state.ToggleButton.ToolTip = string.Format("标题 {0}（已折叠 {1} 段 · 点击展开）", state.Level, state.HiddenBlocks.Count);
+                    }
+                }
+                else
+                {
+                    // Expand: re-insert all hidden blocks right after HostParagraph
+                    Block anchor = state.HostParagraph;
+                    for (int i = 0; i < state.HiddenBlocks.Count; i++)
+                    {
+                        doc.Blocks.InsertAfter(anchor, state.HiddenBlocks[i]);
+                        anchor = state.HiddenBlocks[i];
+                    }
+                    state.HiddenBlocks.Clear();
+                    state.IsCollapsed = false;
+                    if (state.ToggleButton != null)
+                    {
+                        state.ToggleButton.Content = "▾";
+                        state.ToggleButton.ToolTip = string.Format("标题 {0}（点击折叠/展开下方内容）", state.Level);
+                    }
+                }
+            }
+            finally
+            {
+                _isLoading = prev;
+            }
+            ScheduleSave();
+        }
+
+        private void ApplyHeadingLevel(int level)
+        {
+            if (Note.IsLocked) return;
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+
+            Paragraph p = ed.CaretPosition.Paragraph;
+            if (p == null)
+            {
+                p = new Paragraph();
+                ed.Document.Blocks.Add(p);
+            }
+
+            if (level == 0)
+            {
+                HeadingToggleState existing = GetHeadingState(p);
+                if (existing != null && existing.IsCollapsed)
+                {
+                    ToggleHeadingCollapse(existing);
+                }
+                InlineUIContainer uic = GetHeadingToggleContainer(p);
+                if (uic != null) p.Inlines.Remove(uic);
+                ApplyHeadingTypography(p, 0);
+            }
+            else
+            {
+                AttachHeadingToggleToParagraph(ed, p, level);
+            }
+
+            ed.Focus();
+            ScheduleSave();
+        }
+
+        private void SetAllHeadingsCollapsed(bool collapse)
+        {
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+
+            // Snapshot paragraphs first; expand bottom-up or collapse top-down
+            List<Paragraph> paras = new List<Paragraph>();
+            foreach (Block b in ed.Document.Blocks)
+            {
+                Paragraph p = b as Paragraph;
+                if (p != null) paras.Add(p);
+            }
+
+            if (collapse)
+            {
+                for (int i = 0; i < paras.Count; i++)
+                {
+                    if (paras[i].Parent != ed.Document) continue;
+                    HeadingToggleState st = GetHeadingState(paras[i]);
+                    if (st != null && !st.IsCollapsed) ToggleHeadingCollapse(st);
+                }
+            }
+            else
+            {
+                // Repeatedly expand until no collapsed headings remain (handles nested H1 > H2 > H3)
+                bool expandedAny = true;
+                int guard = 0;
+                while (expandedAny && guard++ < 10)
+                {
+                    expandedAny = false;
+                    List<Block> blks = new List<Block>(ed.Document.Blocks);
+                    for (int i = 0; i < blks.Count; i++)
+                    {
+                        HeadingToggleState st = GetHeadingState(blks[i] as Paragraph);
+                        if (st != null && st.IsCollapsed)
+                        {
+                            ToggleHeadingCollapse(st);
+                            expandedAny = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        private List<HeadingToggleState> TemporarilyExpandAllHeadings(FlowDocument doc)
+        {
+            List<HeadingToggleState> collapsedList = new List<HeadingToggleState>();
+            if (doc == null) return collapsedList;
+
+            bool prev = _isLoading;
+            _isLoading = true;
+            try
+            {
+                bool found = true;
+                int guard = 0;
+                while (found && guard++ < 10)
+                {
+                    found = false;
+                    List<Block> blks = new List<Block>(doc.Blocks);
+                    for (int i = 0; i < blks.Count; i++)
+                    {
+                        HeadingToggleState st = GetHeadingState(blks[i] as Paragraph);
+                        if (st != null && st.IsCollapsed)
+                        {
+                            collapsedList.Add(st);
+                            Block anchor = st.HostParagraph;
+                            for (int k = 0; k < st.HiddenBlocks.Count; k++)
+                            {
+                                doc.Blocks.InsertAfter(anchor, st.HiddenBlocks[k]);
+                                anchor = st.HiddenBlocks[k];
+                            }
+                            st.HiddenBlocks.Clear();
+                            st.IsCollapsed = false;
+                            found = true;
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                _isLoading = prev;
+            }
+            return collapsedList;
+        }
+
+        private void RestoreTemporarilyCollapsedHeadings(FlowDocument doc, List<HeadingToggleState> collapsedList)
+        {
+            if (doc == null || collapsedList == null || collapsedList.Count == 0) return;
+            bool prev = _isLoading;
+            _isLoading = true;
+            try
+            {
+                // Re-collapse in reverse order so nested headings fold cleanly back inside outer headings
+                for (int idx = collapsedList.Count - 1; idx >= 0; idx--)
+                {
+                    HeadingToggleState st = collapsedList[idx];
+                    if (st.HostParagraph == null || st.HostParagraph.Parent != doc) continue;
+                    List<Block> toHide = new List<Block>();
+                    Block cur = st.HostParagraph.NextBlock;
+                    while (cur != null)
+                    {
+                        HeadingToggleState hs = GetHeadingState(cur as Paragraph);
+                        if (hs != null && hs.Level <= st.Level) break;
+                        toHide.Add(cur);
+                        cur = cur.NextBlock;
+                    }
+                    st.HiddenBlocks.Clear();
+                    for (int k = 0; k < toHide.Count; k++)
+                    {
+                        doc.Blocks.Remove(toHide[k]);
+                        st.HiddenBlocks.Add(toHide[k]);
+                    }
+                    st.IsCollapsed = true;
+                }
+            }
+            finally
+            {
+                _isLoading = prev;
+            }
+        }
+
+        private List<string> ExtractPageHeadings(FlowDocument doc, List<HeadingToggleState> wasCollapsed)
+        {
+            List<string> list = new List<string>();
+            if (doc == null) return list;
+            int pIdx = 0;
+            foreach (Block block in doc.Blocks)
+            {
+                Paragraph p = block as Paragraph;
+                if (p == null) continue;
+                HeadingToggleState st = GetHeadingState(p);
+                if (st != null && st.Level >= 1 && st.Level <= 3)
+                {
+                    bool collapsed = st.IsCollapsed || (wasCollapsed != null && wasCollapsed.Contains(st));
+                    list.Add(string.Format("{0}|{1}|{2}", pIdx, st.Level, collapsed ? 1 : 0));
+                }
+                pIdx++;
+            }
+            return list;
+        }
+
+        private void RestoreSavedHeadingsForEditor(RichTextBox editor, int pageIndex)
+        {
+            List<string> items = ActiveSection.GetHeadingsForPage(pageIndex);
+            if (items == null || items.Count == 0 || editor == null) return;
+
+            List<Paragraph> paras = new List<Paragraph>();
+            foreach (Block block in editor.Document.Blocks)
+            {
+                Paragraph p = block as Paragraph;
+                if (p != null) paras.Add(p);
+            }
+
+            List<HeadingToggleState> toCollapseAfter = new List<HeadingToggleState>();
+            for (int i = 0; i < items.Count; i++)
+            {
+                string raw = items[i];
+                if (string.IsNullOrEmpty(raw)) continue;
+                string[] parts = raw.Split('|');
+                if (parts.Length < 3) continue;
+                int pIdx, lvl, col;
+                if (!int.TryParse(parts[0], out pIdx) || !int.TryParse(parts[1], out lvl) || !int.TryParse(parts[2], out col))
+                    continue;
+                if (pIdx < 0 || pIdx >= paras.Count || lvl < 1 || lvl > 3) continue;
+
+                HeadingToggleState st = AttachHeadingToggleToParagraph(editor, paras[pIdx], lvl);
+                if (st != null && col == 1) toCollapseAfter.Add(st);
+            }
+
+            // Collapse bottom-up so nested headings fold properly
+            for (int i = toCollapseAfter.Count - 1; i >= 0; i--)
+            {
+                if (!toCollapseAfter[i].IsCollapsed)
+                    ToggleHeadingCollapse(toCollapseAfter[i]);
+            }
+        }
+
+        private void OnOpenListSymbolPopup(object sender, RoutedEventArgs e)
+        {
+            if (Note.IsLocked) return;
+            GetTargetEditor();
+            _listSymbolPopup.IsOpen = !_listSymbolPopup.IsOpen;
+        }
+
+        private static string ToChineseNumeral(int n)
+        {
+            string[] digits = { "零", "一", "二", "三", "四", "五", "六", "七", "八", "九" };
+            if (n <= 0) return "一";
+            if (n < 10) return digits[n];
+            if (n == 10) return "十";
+            if (n < 20) return "十" + digits[n - 10];
+            if (n < 100)
+            {
+                int tens = n / 10;
+                int ones = n % 10;
+                return digits[tens] + "十" + (ones == 0 ? "" : digits[ones]);
+            }
+            return n.ToString();
+        }
+
+        private static string FormatNumberPrefix(string mode, int num)
+        {
+            if (mode == "cn") return ToChineseNumeral(num) + "、";
+            if (mode == "cn_paren") return "（" + ToChineseNumeral(num) + "）";
+            if (mode == "num_dot") return num + ". ";
+            if (mode == "num_paren") return "(" + num + ") ";
+            if (mode == "circle")
+            {
+                string circles = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+                if (num >= 1 && num <= circles.Length) return circles[num - 1] + " ";
+                return "(" + num + ") ";
+            }
+            return num + ". ";
+        }
+
+        private static int GetLeadingPrefixLength(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return 0;
+            // Bullet symbols
+            string[] bullets = { "• ", "▪ ", "▸ ", "★ ", "◆ ", "✓ ", "→ ", "⚡ ", "•", "▪", "▸", "★", "◆", "✓", "→", "⚡" };
+            for (int i = 0; i < bullets.Length; i++)
+            {
+                if (text.StartsWith(bullets[i])) return bullets[i].Length;
+            }
+            // Circle numbers ①..⑳
+            string circles = "①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳";
+            if (circles.IndexOf(text[0]) >= 0)
+            {
+                return (text.Length > 1 && text[1] == ' ') ? 2 : 1;
+            }
+            // (1) or （1） or （一）
+            if (text[0] == '(' || text[0] == '（')
+            {
+                int closeIdx = text.IndexOf(text[0] == '(' ? ')' : '）');
+                if (closeIdx > 1 && closeIdx <= 5)
+                {
+                    int len = closeIdx + 1;
+                    if (len < text.Length && text[len] == ' ') len++;
+                    return len;
+                }
+            }
+            // 1. or 1、
+            int d = 0;
+            while (d < text.Length && d < 3 && char.IsDigit(text[d])) d++;
+            if (d > 0 && d < text.Length && (text[d] == '.' || text[d] == '、' || text[d] == '．'))
+            {
+                int len = d + 1;
+                if (len < text.Length && text[len] == ' ') len++;
+                return len;
+            }
+            // 一、二、十、...
+            string cnChars = "一二三四五六七八九十零";
+            int c = 0;
+            while (c < text.Length && c < 4 && cnChars.IndexOf(text[c]) >= 0) c++;
+            if (c > 0 && c < text.Length && text[c] == '、')
+            {
+                int len = c + 1;
+                if (len < text.Length && text[len] == ' ') len++;
+                return len;
+            }
+            return 0;
+        }
+
+        private static void StripLeadingListPrefix(Paragraph p)
+        {
+            if (p == null) return;
+            Run firstRun = null;
+            foreach (Inline inl in p.Inlines)
+            {
+                Run r = inl as Run;
+                if (r != null && !string.IsNullOrEmpty(r.Text))
+                {
+                    firstRun = r;
+                    break;
+                }
+            }
+            if (firstRun == null) return;
+            int plen = GetLeadingPrefixLength(firstRun.Text);
+            if (plen > 0)
+            {
+                firstRun.Text = firstRun.Text.Substring(plen);
+            }
+        }
+
+        private void ApplyListStyle(string mode, string bulletSymbol, int explicitStartNum)
+        {
+            if (Note.IsLocked) return;
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+
+            List<Paragraph> targets = new List<Paragraph>();
+            if (ed.Selection != null && !ed.Selection.IsEmpty)
+            {
+                TextPointer selStart = ed.Selection.Start;
+                TextPointer selEnd = ed.Selection.End;
+                List<Block> blocks = new List<Block>(ed.Document.Blocks);
+                for (int i = 0; i < blocks.Count; i++)
+                {
+                    Paragraph p = blocks[i] as Paragraph;
+                    if (p != null && p.ContentEnd.CompareTo(selStart) >= 0 && p.ContentStart.CompareTo(selEnd) <= 0)
+                        targets.Add(p);
+                }
+            }
+            if (targets.Count == 0)
+            {
+                Paragraph curP = ed.CaretPosition.Paragraph;
+                if (curP == null)
+                {
+                    curP = new Paragraph();
+                    ed.Document.Blocks.Add(curP);
+                }
+                targets.Add(curP);
+            }
+
+            int startNum = Math.Max(1, explicitStartNum);
+
+            for (int i = 0; i < targets.Count; i++)
+            {
+                Paragraph p = targets[i];
+                StripLeadingListPrefix(p);
+                if (mode == "clear") continue;
+
+                string prefix = (mode == "bullet")
+                    ? ((bulletSymbol ?? "•") + " ")
+                    : FormatNumberPrefix(mode, startNum + i);
+
+                Run firstRun = null;
+                foreach (Inline inl in p.Inlines)
+                {
+                    Run r = inl as Run;
+                    if (r != null) { firstRun = r; break; }
+                }
+                if (firstRun != null)
+                {
+                    firstRun.Text = prefix + firstRun.Text;
+                }
+                else
+                {
+                    Run nr = new Run(prefix);
+                    p.Inlines.Add(nr);
+                    if (targets.Count == 1) ed.CaretPosition = nr.ContentEnd;
+                }
+            }
+
+            ed.Focus();
+            ScheduleSave();
+        }
+
         private void OnOpenTypographyPopup(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
@@ -2712,6 +3615,305 @@ namespace DesktopStickyNotes
             ScheduleSave();
         }
 
+        private static bool IsImageFilePath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            string ext = Path.GetExtension(path);
+            if (string.IsNullOrEmpty(ext)) return false;
+            ext = ext.ToLowerInvariant();
+            return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif" || ext == ".tif" || ext == ".tiff";
+        }
+
+        private static bool HasDroppableFiles(IDataObject data)
+        {
+            if (data == null || !data.GetDataPresent(DataFormats.FileDrop)) return false;
+            string[] files = data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null) return false;
+            for (int i = 0; i < files.Length; i++)
+            {
+                if (!string.IsNullOrEmpty(files[i]) && File.Exists(files[i])) return true;
+            }
+            return false;
+        }
+
+        private void OnEditorPreviewDragOver(object sender, DragEventArgs e)
+        {
+            if (!Note.IsLocked && HasDroppableFiles(e.Data))
+            {
+                e.Effects = DragDropEffects.Copy;
+                e.Handled = true;
+            }
+        }
+
+        private void OnEditorPreviewDrop(RichTextBox ed, int pageIdx, DragEventArgs e)
+        {
+            if (Note.IsLocked) return;
+            if (HasDroppableFiles(e.Data))
+            {
+                e.Handled = true;
+                SetActivePage(pageIdx);
+                string[] files = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (files != null)
+                {
+                    for (int i = 0; i < files.Length; i++)
+                    {
+                        if (string.IsNullOrEmpty(files[i]) || !File.Exists(files[i])) continue;
+                        if (IsImageFilePath(files[i]))
+                            InsertImageFileIntoEditor(files[i], ed);
+                        else
+                            InsertAttachmentFileIntoEditor(files[i], ed);
+                    }
+                }
+                ed.Focus();
+            }
+        }
+
+        private static string GetFileTypeIcon(string fileName)
+        {
+            string ext = (Path.GetExtension(fileName) ?? "").ToLowerInvariant();
+            if (ext == ".doc" || ext == ".docx") return "📘";
+            if (ext == ".pdf") return "📕";
+            if (ext == ".xls" || ext == ".xlsx" || ext == ".csv") return "📗";
+            if (ext == ".ppt" || ext == ".pptx") return "📙";
+            if (ext == ".md" || ext == ".txt") return "📝";
+            if (ext == ".zip" || ext == ".rar" || ext == ".7z") return "🗜";
+            if (ext == ".mp4" || ext == ".mov" || ext == ".avi" || ext == ".mkv") return "🎬";
+            if (ext == ".mp3" || ext == ".wav" || ext == ".flac") return "🎵";
+            return "📄";
+        }
+
+        private static string FormatFileSize(long bytes)
+        {
+            if (bytes < 1024) return bytes + " B";
+            if (bytes < 1024 * 1024) return (bytes / 1024.0).ToString("0.0") + " KB";
+            return (bytes / (1024.0 * 1024.0)).ToString("0.1") + " MB";
+        }
+
+        private Border CreateAttachmentCard(string relPath, string origName, long fileSize)
+        {
+            string extLabel = (Path.GetExtension(origName) ?? "").TrimStart('.').ToUpperInvariant();
+            if (string.IsNullOrEmpty(extLabel)) extLabel = "文件";
+
+            Border card = new Border
+            {
+                Tag = string.Format("ATTACHMENT|{0}|{1}|{2}", relPath, origName.Replace("|", "_"), fileSize),
+                CornerRadius = new CornerRadius(8),
+                BorderThickness = new Thickness(1),
+                Background = UiStyles.Brush(225, 255, 255, 255),
+                BorderBrush = UiStyles.Brush("#CBD5E1"),
+                Padding = new Thickness(9, 6, 10, 6),
+                Margin = new Thickness(0, 4, 0, 4),
+                Cursor = Cursors.Hand
+            };
+
+            StackPanel row = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            row.Children.Add(new TextBlock
+            {
+                Text = GetFileTypeIcon(origName),
+                FontSize = 17,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(0, 0, 8, 0)
+            });
+
+            StackPanel info = new StackPanel { Orientation = Orientation.Vertical, VerticalAlignment = VerticalAlignment.Center };
+            info.Children.Add(new TextBlock
+            {
+                Text = origName,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = UiStyles.Brush("#0F172A"),
+                MaxWidth = 220,
+                TextTrimming = TextTrimming.CharacterEllipsis
+            });
+            info.Children.Add(new TextBlock
+            {
+                Text = string.Format("{0} · {1} · 单击打开", extLabel, FormatFileSize(fileSize)),
+                FontSize = 10,
+                Foreground = UiStyles.Brush("#64748B"),
+                Margin = new Thickness(0, 1, 0, 0)
+            });
+            row.Children.Add(info);
+            card.Child = row;
+            return card;
+        }
+
+        private void RewireAttachmentCard(Border card, InlineUIContainer uic)
+        {
+            if (card == null || uic == null) return;
+            string tag = card.Tag as string;
+            if (string.IsNullOrEmpty(tag) || !tag.StartsWith("ATTACHMENT|")) return;
+            string[] parts = tag.Split('|');
+            if (parts.Length < 3) return;
+            string relPath = parts[1];
+            string origName = parts[2];
+
+            card.Cursor = Cursors.Hand;
+            card.ToolTip = origName + "\n单击直接打开 · 右键另存为 / 定位文件夹 / 删除";
+
+            if (_wiredUiElements.Add(card))
+            {
+                card.MouseEnter += delegate
+                {
+                    card.Background = UiStyles.Brush("#F1F5F9");
+                    card.BorderBrush = UiStyles.Brush("#94A3B8");
+                };
+                card.MouseLeave += delegate
+                {
+                    card.Background = UiStyles.Brush(225, 255, 255, 255);
+                    card.BorderBrush = UiStyles.Brush("#CBD5E1");
+                };
+                card.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    e.Handled = true;
+                    OpenAttachmentFile(relPath, origName);
+                };
+            }
+
+            ContextMenu cm = new ContextMenu();
+            MenuItem openMi = new MenuItem { Header = "📂 打开文件" };
+            openMi.Click += delegate { OpenAttachmentFile(relPath, origName); };
+            cm.Items.Add(openMi);
+
+            MenuItem saveAsMi = new MenuItem { Header = "💾 另存为..." };
+            saveAsMi.Click += delegate
+            {
+                string full = _storage.ResolveAttachmentPath(relPath);
+                if (!File.Exists(full))
+                {
+                    MessageBox.Show("附件文件不存在或已被移除。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    return;
+                }
+                SaveFileDialog sfd = new SaveFileDialog { FileName = origName, Title = "将附件另存为" };
+                if (sfd.ShowDialog(this) == true)
+                {
+                    try { File.Copy(full, sfd.FileName, true); }
+                    catch (Exception ex) { MessageBox.Show("另存失败：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning); }
+                }
+            };
+            cm.Items.Add(saveAsMi);
+
+            MenuItem locateMi = new MenuItem { Header = "📁 打开所在目录" };
+            locateMi.Click += delegate
+            {
+                string full = _storage.ResolveAttachmentPath(relPath);
+                if (File.Exists(full))
+                {
+                    try { Process.Start("explorer.exe", "/select,\"" + full + "\""); } catch { }
+                }
+            };
+            cm.Items.Add(locateMi);
+
+            if (!Note.IsLocked)
+            {
+                cm.Items.Add(new Separator());
+                MenuItem delMi = new MenuItem { Header = "🗑 删除此附件" };
+                delMi.Click += delegate
+                {
+                    if (Note.IsLocked) return;
+                    Paragraph parentP = uic.Parent as Paragraph;
+                    if (parentP != null)
+                    {
+                        parentP.Inlines.Remove(uic);
+                        _storage.DeleteAttachmentFile(relPath);
+                        ScheduleSave();
+                    }
+                };
+                cm.Items.Add(delMi);
+            }
+            card.ContextMenu = cm;
+        }
+
+        private void OpenAttachmentFile(string relPath, string origName)
+        {
+            string full = _storage.ResolveAttachmentPath(relPath);
+            if (string.IsNullOrEmpty(full) || !File.Exists(full))
+            {
+                MessageBox.Show("找不到附件文件「" + origName + "」，可能已被手动移除。", "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            try
+            {
+                Process.Start(new ProcessStartInfo(full) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("无法打开该文件：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void InsertAttachmentFileIntoEditor(string sourceFilePath, RichTextBox targetEditor = null)
+        {
+            if (Note.IsLocked || string.IsNullOrEmpty(sourceFilePath) || !File.Exists(sourceFilePath)) return;
+            try
+            {
+                FileInfo fi = new FileInfo(sourceFilePath);
+                if (fi.Length > 50L * 1024L * 1024L)
+                {
+                    if (MessageBox.Show(
+                        string.Format("文件「{0}」较大（{1}），确定复制一份保存到便签本地附件库吗？", fi.Name, FormatFileSize(fi.Length)),
+                        "大文件确认",
+                        MessageBoxButton.YesNo,
+                        MessageBoxImage.Question) != MessageBoxResult.Yes)
+                    {
+                        return;
+                    }
+                }
+
+                string origName;
+                long fileSize;
+                string relPath = _storage.SaveAttachmentFile(Note.Id, sourceFilePath, out origName, out fileSize);
+                Border card = CreateAttachmentCard(relPath, origName, fileSize);
+
+                RichTextBox ed = targetEditor ?? GetTargetEditor();
+                if (ed == null) return;
+                TextPointer caret = ed.CaretPosition;
+                InlineUIContainer uic = new InlineUIContainer(card, caret);
+                uic.BaselineAlignment = BaselineAlignment.Center;
+                RewireAttachmentCard(card, uic);
+                ed.CaretPosition = uic.ContentEnd;
+                ScheduleSave();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("添加附件失败：" + ex.Message, "提示", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+        }
+
+        private void OnInsertAttachment(object sender, RoutedEventArgs e)
+        {
+            if (Note.IsLocked) return;
+            OpenFileDialog dlg = new OpenFileDialog();
+            dlg.Title = "选择要添加的文档或文件附件";
+            dlg.Filter = "常用文档|*.doc;*.docx;*.pdf;*.xls;*.xlsx;*.ppt;*.pptx;*.md;*.txt;*.zip;*.rar;*.7z|所有文件|*.*";
+            dlg.Multiselect = true;
+            if (dlg.ShowDialog(this) == true)
+            {
+                RichTextBox ed = GetTargetEditor();
+                for (int i = 0; i < dlg.FileNames.Length; i++)
+                {
+                    if (IsImageFilePath(dlg.FileNames[i]))
+                        InsertImageFileIntoEditor(dlg.FileNames[i], ed);
+                    else
+                        InsertAttachmentFileIntoEditor(dlg.FileNames[i], ed);
+                }
+            }
+        }
+
+        private void InsertImageFileIntoEditor(string filePath, RichTextBox targetEditor)
+        {
+            try
+            {
+                BitmapImage bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.UriSource = new Uri(filePath, UriKind.Absolute);
+                bi.EndInit();
+                bi.Freeze();
+                InsertBitmapIntoEditor(bi, targetEditor, false);
+            }
+            catch { }
+        }
+
         private void OnEditorPasting(object sender, DataObjectPastingEventArgs e)
         {
             if (Note.IsLocked)
@@ -2719,22 +3921,210 @@ namespace DesktopStickyNotes
                 e.CancelCommand();
                 return;
             }
+            RichTextBox targetEd = sender as RichTextBox;
             if (Clipboard.ContainsImage())
             {
                 BitmapSource bmp = Clipboard.GetImage();
                 if (bmp != null)
                 {
                     e.CancelCommand();
-                    InsertBitmapIntoEditor(bmp);
+                    // Force opaque Bgr32 to fix Windows/WeChat/Snipaste 32-bit DIB zero-alpha blank white paste bug!
+                    InsertBitmapIntoEditor(bmp, targetEd, true);
+                    return;
+                }
+            }
+            if (Clipboard.ContainsFileDropList())
+            {
+                System.Collections.Specialized.StringCollection files = Clipboard.GetFileDropList();
+                bool hasAnyFile = false;
+                for (int i = 0; i < files.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(files[i]) && File.Exists(files[i])) { hasAnyFile = true; break; }
+                }
+                if (hasAnyFile)
+                {
+                    e.CancelCommand();
+                    for (int i = 0; i < files.Count; i++)
+                    {
+                        if (string.IsNullOrEmpty(files[i]) || !File.Exists(files[i])) continue;
+                        if (IsImageFilePath(files[i]))
+                            InsertImageFileIntoEditor(files[i], targetEd);
+                        else
+                            InsertAttachmentFileIntoEditor(files[i], targetEd);
+                    }
                 }
             }
         }
 
-        private void InsertBitmapIntoEditor(BitmapSource source)
+        private static bool IsPointOnImageResizeZone(Image img, Point pt)
         {
+            if (img == null || img.ActualWidth < 20 || img.ActualHeight < 20) return false;
+            bool nearRight = (img.ActualWidth - pt.X) <= 18;
+            bool nearBottom = (img.ActualHeight - pt.Y) <= 18;
+            return nearRight || nearBottom;
+        }
+
+        private void OnWindowPreviewMouseMoveForImageResize(object sender, MouseEventArgs e)
+        {
+            if (_resizingImage == null) return;
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                EndImageResize();
+                return;
+            }
+
+            Point cur = e.GetPosition(this);
+            double dx = cur.X - _imgResizeStartPt.X;
+            double dy = cur.Y - _imgResizeStartPt.Y;
+            double delta = (Math.Abs(dx) >= Math.Abs(dy)) ? dx : (dy * _imgResizeAspect);
+
+            double maxW = Math.Max(180, ActualWidth - 62);
+            double newW = Math.Max(48, Math.Min(maxW, _imgResizeStartW + delta));
+            _resizingImage.MaxWidth = maxW;
+            _resizingImage.Width = Math.Round(newW);
+            _resizingImage.Height = double.NaN;
+        }
+
+        private void EndImageResize()
+        {
+            if (_resizingImage == null) return;
+            _resizingImage = null;
+            ScheduleSave();
+        }
+
+        private void ScaleImageWidth(Image img, double targetWidth)
+        {
+            if (img == null || Note.IsLocked) return;
+            double maxW = Math.Max(180, ActualWidth - 62);
+            double clamped = Math.Max(48, Math.Min(maxW, targetWidth));
+            img.MaxWidth = maxW;
+            img.Width = Math.Round(clamped);
+            img.Height = double.NaN;
+            ScheduleSave();
+        }
+
+        private void AttachImageContextMenu(Image img, InlineUIContainer uic)
+        {
+            if (img == null || uic == null) return;
+            img.ToolTip = "拖动右边/下边或右下角可缩放大小 · Ctrl+滚轮缩放 · 右键更多选项";
+            img.Cursor = Cursors.Hand;
+
+            if (_wiredUiElements.Add(img))
+            {
+                img.MouseMove += delegate(object s, MouseEventArgs e)
+                {
+                    if (Note.IsLocked || _resizingImage != null) return;
+                    Point pt = e.GetPosition(img);
+                    bool nearRight = (img.ActualWidth - pt.X) <= 18;
+                    bool nearBottom = (img.ActualHeight - pt.Y) <= 18;
+                    if (nearRight && nearBottom) img.Cursor = Cursors.SizeNWSE;
+                    else if (nearRight) img.Cursor = Cursors.SizeWE;
+                    else if (nearBottom) img.Cursor = Cursors.SizeNS;
+                    else img.Cursor = Cursors.Hand;
+                };
+
+                img.PreviewMouseLeftButtonDown += delegate(object s, MouseButtonEventArgs e)
+                {
+                    if (Note.IsLocked) return;
+                    Point pt = e.GetPosition(img);
+                    if (IsPointOnImageResizeZone(img, pt))
+                    {
+                        _resizingImage = img;
+                        _imgResizeStartPt = e.GetPosition(this);
+                        _imgResizeStartW = img.ActualWidth > 20 ? img.ActualWidth : 220;
+                        double h = img.ActualHeight > 20 ? img.ActualHeight : 160;
+                        _imgResizeAspect = _imgResizeStartW / h;
+                        e.Handled = true;
+                    }
+                };
+
+                img.PreviewMouseWheel += delegate(object s, MouseWheelEventArgs e)
+                {
+                    if (Note.IsLocked) return;
+                    if (Keyboard.Modifiers == ModifierKeys.Control)
+                    {
+                        double curW = img.ActualWidth > 20 ? img.ActualWidth : 220;
+                        double factor = e.Delta > 0 ? 1.12 : 0.88;
+                        ScaleImageWidth(img, curW * factor);
+                        e.Handled = true;
+                    }
+                };
+            }
+
+            ContextMenu cm = new ContextMenu();
+
+            MenuItem zoomIn = new MenuItem { Header = "🔍 放大 (+20%)" };
+            zoomIn.Click += delegate
+            {
+                double curW = img.ActualWidth > 20 ? img.ActualWidth : 220;
+                ScaleImageWidth(img, curW * 1.2);
+            };
+            cm.Items.Add(zoomIn);
+
+            MenuItem zoomOut = new MenuItem { Header = "🔎 缩小 (-20%)" };
+            zoomOut.Click += delegate
+            {
+                double curW = img.ActualWidth > 20 ? img.ActualWidth : 220;
+                ScaleImageWidth(img, curW * 0.8);
+            };
+            cm.Items.Add(zoomOut);
+
+            MenuItem fitW = new MenuItem { Header = "↔ 适应窗口宽度" };
+            fitW.Click += delegate
+            {
+                ScaleImageWidth(img, Math.Max(180, ActualWidth - 62));
+            };
+            cm.Items.Add(fitW);
+
+            MenuItem resetOrig = new MenuItem { Header = "1:1 恢复默认大小" };
+            resetOrig.Click += delegate
+            {
+                if (Note.IsLocked) return;
+                img.Width = double.NaN;
+                img.Height = double.NaN;
+                img.MaxWidth = Math.Max(160, ActualWidth - 62);
+                ScheduleSave();
+            };
+            cm.Items.Add(resetOrig);
+
+            cm.Items.Add(new Separator());
+
+            MenuItem delImg = new MenuItem { Header = "🗑 删除此图片" };
+            delImg.Click += delegate
+            {
+                if (Note.IsLocked) return;
+                Paragraph parentP = uic.Parent as Paragraph;
+                if (parentP != null)
+                {
+                    parentP.Inlines.Remove(uic);
+                    ScheduleSave();
+                }
+            };
+            cm.Items.Add(delImg);
+            img.ContextMenu = cm;
+        }
+
+        private void InsertBitmapIntoEditor(BitmapSource source, RichTextBox targetEditor = null, bool forceOpaque = false)
+        {
+            BitmapSource finalSrc = source;
+            if (forceOpaque)
+            {
+                try
+                {
+                    FormatConvertedBitmap conv = new FormatConvertedBitmap();
+                    conv.BeginInit();
+                    conv.Source = source;
+                    conv.DestinationFormat = PixelFormats.Bgr32;
+                    conv.EndInit();
+                    conv.Freeze();
+                    finalSrc = conv;
+                }
+                catch { }
+            }
+
             // Encode to PNG in memory so XamlPackage saves cleanly with small footprint
             PngBitmapEncoder encoder = new PngBitmapEncoder();
-            encoder.Frames.Add(BitmapFrame.Create(source));
+            encoder.Frames.Add(BitmapFrame.Create(finalSrc));
             byte[] pngBytes;
             using (MemoryStream ms = new MemoryStream())
             {
@@ -2757,70 +4147,84 @@ namespace DesktopStickyNotes
                 Margin = new Thickness(0, 4, 0, 4)
             };
 
-            TextPointer caret = _editor.CaretPosition;
-            new InlineUIContainer(img, caret);
+            RichTextBox ed = targetEditor ?? GetTargetEditor();
+            if (ed == null) return;
+            TextPointer caret = ed.CaretPosition;
+            InlineUIContainer uic = new InlineUIContainer(img, caret);
+            AttachImageContextMenu(img, uic);
+            ed.CaretPosition = uic.ContentEnd;
             ScheduleSave();
         }
 
         private void OnToggleBold(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
-            EditingCommands.ToggleBold.Execute(null, _editor);
-            _editor.Focus();
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+            EditingCommands.ToggleBold.Execute(null, ed);
+            ed.Focus();
             ScheduleSave();
         }
 
         private void OnOpenTextColorPopup(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
+            GetTargetEditor();
             _colorTextPopup.IsOpen = !_colorTextPopup.IsOpen;
         }
 
         private void OnOpenHighlightPopup(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
+            GetTargetEditor();
             _highlightPopup.IsOpen = !_highlightPopup.IsOpen;
         }
 
         private void ApplyForegroundColor(string hex)
         {
             if (Note.IsLocked) return;
-            TextSelection sel = _editor.Selection;
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+            TextSelection sel = ed.Selection;
             if (!sel.IsEmpty)
             {
                 sel.ApplyPropertyValue(TextElement.ForegroundProperty, BrushFromHex(hex));
             }
-            _editor.Focus();
+            ed.Focus();
             ScheduleSave();
         }
 
         private void ApplyHighlightColor(string hex)
         {
             if (Note.IsLocked) return;
-            TextSelection sel = _editor.Selection;
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+            TextSelection sel = ed.Selection;
             if (!sel.IsEmpty)
             {
                 Brush val = string.IsNullOrEmpty(hex) ? (Brush)Brushes.Transparent : BrushFromHex(hex);
                 sel.ApplyPropertyValue(TextElement.BackgroundProperty, val);
             }
-            _editor.Focus();
+            ed.Focus();
             ScheduleSave();
         }
 
         private void OnInsertCheckbox(object sender, RoutedEventArgs e)
         {
             if (Note.IsLocked) return;
-            Paragraph p = _editor.CaretPosition.Paragraph;
+            RichTextBox ed = GetTargetEditor();
+            if (ed == null) return;
+            Paragraph p = ed.CaretPosition.Paragraph;
             if (p == null)
             {
                 p = new Paragraph();
-                _editor.Document.Blocks.Add(p);
+                ed.Document.Blocks.Add(p);
             }
             else if (ParagraphHasCheckBox(p))
             {
                 // Current line already has a checkbox -> create a new todo line right below it!
                 Paragraph nextP = new Paragraph();
-                _editor.Document.Blocks.InsertAfter(p, nextP);
+                ed.Document.Blocks.InsertAfter(p, nextP);
                 p = nextP;
             }
 
@@ -2844,9 +4248,9 @@ namespace DesktopStickyNotes
                 Run trailing = new Run("");
                 p.Inlines.Add(container);
                 p.Inlines.Add(trailing);
-                _editor.CaretPosition = trailing.ContentEnd;
+                ed.CaretPosition = trailing.ContentEnd;
             }
-            _editor.Focus();
+            ed.Focus();
             ScheduleSave();
         }
 
@@ -3004,13 +4408,26 @@ namespace DesktopStickyNotes
 
         private void OnDeleteNote(object sender, RoutedEventArgs e)
         {
-            if (Note.IsLinkedDoc)
+            // Smart delete: if the user selected an image or text inside the note, delete ONLY the selection!
+            RichTextBox ed = GetTargetEditor();
+            if (!Note.IsLocked && ed != null && ed.Selection != null && !ed.Selection.IsEmpty)
             {
-                string title = string.IsNullOrEmpty(Note.Title) ? "关联笔记" : Note.Title;
-                if (MessageBox.Show("确定删除关联笔记「" + title + "」吗？（删除后可在回收站恢复）", "防误删确认", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes)
-                {
-                    return;
-                }
+                ed.Selection.Text = "";
+                ed.Focus();
+                ScheduleSave();
+                return;
+            }
+
+            string title = Note.IsLinkedDoc
+                ? (string.IsNullOrEmpty(Note.Title) ? "关联笔记" : Note.Title)
+                : Note.GetDisplaySnippet();
+            if (MessageBox.Show(
+                "确定删除【整篇便签】「" + title + "」吗？（删除后可在回收站恢复）\n\n提示：如果只想删除图片或文字，请先选中后点击此按钮 / 按 Delete 键，或在图片上右键删除。",
+                "删除整篇便签确认",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Question) != MessageBoxResult.Yes)
+            {
+                return;
             }
             SaveNow();
             _controller.SoftDeleteNote(Note.Id);
@@ -3018,12 +4435,14 @@ namespace DesktopStickyNotes
 
         private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
         {
-            if (e.Key == Key.Escape && (_settingsPopup.IsOpen || _colorTextPopup.IsOpen || _highlightPopup.IsOpen || _typographyPopup.IsOpen))
+            if (e.Key == Key.Escape && (_settingsPopup.IsOpen || _colorTextPopup.IsOpen || _highlightPopup.IsOpen || _typographyPopup.IsOpen || _listSymbolPopup.IsOpen || _headingPopup.IsOpen))
             {
                 _settingsPopup.IsOpen = false;
                 _colorTextPopup.IsOpen = false;
                 _highlightPopup.IsOpen = false;
                 _typographyPopup.IsOpen = false;
+                _listSymbolPopup.IsOpen = false;
+                _headingPopup.IsOpen = false;
                 e.Handled = true;
             }
         }
@@ -3048,8 +4467,19 @@ namespace DesktopStickyNotes
                 NoteSectionInfo sec = ActiveSection;
                 for (int i = 0; i < _pageEditors.Count; i++)
                 {
-                    SetSavedTodoStatesForPage(i, ExtractParagraphTodoStates(_pageEditors[i].Document));
-                    _storage.SaveFlowDocument(Note.Id, sec.Id, i, _pageEditors[i].Document);
+                    FlowDocument doc = _pageEditors[i].Document;
+                    List<HeadingToggleState> collapsedBackup = TemporarilyExpandAllHeadings(doc);
+                    try
+                    {
+                        SetSavedTodoStatesForPage(i, ExtractParagraphTodoStates(doc));
+                        sec.SetAttachmentsForPage(i, ExtractPageAttachments(doc));
+                        sec.SetHeadingsForPage(i, ExtractPageHeadings(doc, collapsedBackup));
+                        _storage.SaveFlowDocument(Note.Id, sec.Id, i, doc);
+                    }
+                    finally
+                    {
+                        RestoreTemporarilyCollapsedHeadings(doc, collapsedBackup);
+                    }
                 }
                 sec.PageCount = _pageEditors.Count;
                 sec.CurrentPageIndex = _currentPageIndex;
@@ -3118,6 +4548,11 @@ namespace DesktopStickyNotes
                         else if (uic.Child is Image)
                         {
                             sb.Append("[图片]");
+                        }
+                        else if (uic.Child is Border && ((Border)uic.Child).Tag is string && ((string)((Border)uic.Child).Tag).StartsWith("ATTACHMENT|"))
+                        {
+                            string[] ap = ((string)((Border)uic.Child).Tag).Split('|');
+                            sb.Append(ap.Length >= 3 ? ("[附件:" + ap[2] + "]") : "[附件]");
                         }
                     }
                     else

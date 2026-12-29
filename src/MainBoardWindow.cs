@@ -1581,7 +1581,7 @@ namespace DesktopStickyNotes
 
             for (int i = 0; i < filtered.Count; i++)
             {
-                _listPanel.Children.Add(CreateNoteCard(filtered[i], t));
+                _listPanel.Children.Add(CreateNoteCard(filtered[i], t, filtered, i));
             }
 
             if (filtered.Count == 0)
@@ -1787,7 +1787,114 @@ namespace DesktopStickyNotes
             }
         }
 
-        private Border CreateNoteCard(NoteItem n, BoardThemePreset t)
+        private static bool TryParseHHmmAt(string s, int pos, out int minutes)
+        {
+            minutes = -1;
+            if (string.IsNullOrEmpty(s) || pos < 0 || pos + 5 > s.Length) return false;
+            if ((s[pos + 2] != ':' && s[pos + 2] != '：')
+                || !char.IsDigit(s[pos]) || !char.IsDigit(s[pos + 1])
+                || !char.IsDigit(s[pos + 3]) || !char.IsDigit(s[pos + 4]))
+                return false;
+            int hh = (s[pos] - '0') * 10 + (s[pos + 1] - '0');
+            int mm = (s[pos + 3] - '0') * 10 + (s[pos + 4] - '0');
+            if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return false;
+            minutes = hh * 60 + mm;
+            return true;
+        }
+
+        private static bool TryParseRangeAfterStart(string s, int afterStartPos, out int endMin, out int afterEndPos)
+        {
+            endMin = -1;
+            afterEndPos = afterStartPos;
+            if (string.IsNullOrEmpty(s)) return false;
+            int p = afterStartPos;
+            while (p < s.Length && s[p] == ' ') p++;
+            if (p >= s.Length) return false;
+            char sep = s[p];
+            if (sep != '-' && sep != '–' && sep != '—' && sep != '~' && sep != '～' && sep != '到') return false;
+            p++;
+            while (p < s.Length && s[p] == ' ') p++;
+            if (TryParseHHmmAt(s, p, out endMin))
+            {
+                afterEndPos = p + 5;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool TryFindTimeRangeInText(string text, int expectedStartMin, out int startMin, out int endMin)
+        {
+            startMin = -1;
+            endMin = -1;
+            if (string.IsNullOrEmpty(text)) return false;
+            for (int i = 0; i <= text.Length - 5; i++)
+            {
+                int sm;
+                if (TryParseHHmmAt(text, i, out sm))
+                {
+                    int em, afterEnd;
+                    if (TryParseRangeAfterStart(text, i + 5, out em, out afterEnd))
+                    {
+                        if (expectedStartMin < 0 || sm == expectedStartMin)
+                        {
+                            startMin = sm;
+                            endMin = em;
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool TryGetTodoScheduleDisplay(NoteItem n, List<NoteItem> sortedList, int curIdx, out string displayTitle, out string durationBadge)
+        {
+            displayTitle = null;
+            durationBadge = null;
+            if (n == null || n.IsDeleted || _currentSection != BoardSection.Todos || _controller.IsNoteOnlyCategory(n.Category))
+                return false;
+
+            string raw = !string.IsNullOrWhiteSpace(n.Title) ? n.Title.Trim() : (n.GetDisplaySnippet() ?? "").Trim();
+            int startMin;
+            if (!TryParseHHmmAt(raw, 0, out startMin)) return false;
+
+            int endMin = -1;
+            string taskName;
+            int afterEnd;
+            if (TryParseRangeAfterStart(raw, 5, out endMin, out afterEnd))
+            {
+                taskName = raw.Substring(afterEnd).Trim();
+            }
+            else
+            {
+                taskName = raw.Substring(5).Trim();
+                int foundStart, foundEnd;
+                if (TryFindTimeRangeInText(n.PlainText, startMin, out foundStart, out foundEnd))
+                {
+                    endMin = foundEnd;
+                }
+                else if (sortedList != null && curIdx >= 0 && curIdx + 1 < sortedList.Count)
+                {
+                    int nextStart = GetScheduleSortMinutes(sortedList[curIdx + 1]);
+                    if (nextStart > startMin && (nextStart - startMin) <= 480)
+                    {
+                        endMin = nextStart;
+                    }
+                }
+            }
+
+            if (endMin <= startMin) return false;
+            int mins = endMin - startMin;
+            string rangeStr = string.Format("{0:D2}:{1:D2}-{2:D2}:{3:D2}", startMin / 60, startMin % 60, endMin / 60, endMin % 60);
+            displayTitle = string.IsNullOrEmpty(taskName) ? rangeStr : (rangeStr + " " + taskName);
+
+            if (mins < 60) durationBadge = string.Format("共{0}分钟", mins);
+            else if (mins % 60 == 0) durationBadge = string.Format("共{0}小时", mins / 60);
+            else durationBadge = string.Format("共{0}小时{1}分", mins / 60, mins % 60);
+            return true;
+        }
+
+        private Border CreateNoteCard(NoteItem n, BoardThemePreset t, List<NoteItem> sortedList, int curIdx)
         {
             NoteColorPreset color = NoteColorPreset.GetById(n.ColorId);
             double cardAlpha = Math.Max(0.22, Math.Min(1.0, _store.BoardOpacity));
@@ -2000,19 +2107,57 @@ namespace DesktopStickyNotes
 
             // Center content
             StackPanel center = new StackPanel();
-            TextBlock bodyText = new TextBlock
+            string schedTitle, schedDuration;
+            if (TryGetTodoScheduleDisplay(n, sortedList, curIdx, out schedTitle, out schedDuration))
             {
-                Text = n.GetDisplaySnippet(),
-                FontFamily = GetBoardFontFamily(),
-                FontSize = Math.Max(11, _store.BoardFontSize),
-                FontWeight = n.IsCompleted ? FontWeights.Normal : GetBoardFontWeight(),
-                TextWrapping = TextWrapping.Wrap,
-                MaxHeight = 68,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = n.IsCompleted ? GetSecondaryTextBrush(t) : GetPrimaryTextBrush(t),
-                TextDecorations = n.IsCompleted ? TextDecorations.Strikethrough : null
-            };
-            center.Children.Add(bodyText);
+                WrapPanel titleRow = new WrapPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+                TextBlock bodyText = new TextBlock
+                {
+                    Text = schedTitle,
+                    FontFamily = GetBoardFontFamily(),
+                    FontSize = Math.Max(11, _store.BoardFontSize),
+                    FontWeight = n.IsCompleted ? FontWeights.Normal : GetBoardFontWeight(),
+                    TextWrapping = TextWrapping.Wrap,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Foreground = n.IsCompleted ? GetSecondaryTextBrush(t) : GetPrimaryTextBrush(t),
+                    TextDecorations = n.IsCompleted ? TextDecorations.Strikethrough : null
+                };
+                titleRow.Children.Add(bodyText);
+
+                Border durPill = new Border
+                {
+                    CornerRadius = new CornerRadius(5),
+                    Background = UiStyles.BrushWithAlpha(t.AccentHex, t.IsDark ? 0.22 : 0.12),
+                    Padding = new Thickness(6, 1, 6, 1),
+                    Margin = new Thickness(7, 1, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                    Child = new TextBlock
+                    {
+                        Text = schedDuration,
+                        FontSize = 11,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = UiStyles.Brush(t.AccentHex)
+                    }
+                };
+                titleRow.Children.Add(durPill);
+                center.Children.Add(titleRow);
+            }
+            else
+            {
+                TextBlock bodyText = new TextBlock
+                {
+                    Text = n.GetDisplaySnippet(),
+                    FontFamily = GetBoardFontFamily(),
+                    FontSize = Math.Max(11, _store.BoardFontSize),
+                    FontWeight = n.IsCompleted ? FontWeights.Normal : GetBoardFontWeight(),
+                    TextWrapping = TextWrapping.Wrap,
+                    MaxHeight = 68,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    Foreground = n.IsCompleted ? GetSecondaryTextBrush(t) : GetPrimaryTextBrush(t),
+                    TextDecorations = n.IsCompleted ? TextDecorations.Strikethrough : null
+                };
+                center.Children.Add(bodyText);
+            }
 
             // Meta row (category + countdown + locked)
             WrapPanel meta = new WrapPanel { Margin = new Thickness(0, 5, 0, 0) };
